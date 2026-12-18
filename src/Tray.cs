@@ -8,11 +8,14 @@ using System.Windows.Forms;
 
 sealed class Alerts {
     HashSet<string> previous;
+    public int Working {get; private set;}
+    public int IconIndex {get {return Badge + (Working > 0 ? 3 : 0);}}
     public int Urgent {get; private set;}
     public int Replies {get; private set;}
     public int Badge {get {return Urgent > 0 ? 2 : Replies > 0 ? 1 : 0;}}
     public IntPtr Target {get; private set;}
     public bool Update(IEnumerable<Tab> tabs) {
+        Working = tabs.Count(t => t.Group == 2);
         var pending = tabs.Where(t => t.Attention).OrderBy(t => t.State == "done").ToList();
         var urgent = new HashSet<string>(pending.Where(t => t.State != "done").Select(t => t.Event + "/" + t.State));
         Urgent = urgent.Count;
@@ -35,19 +38,31 @@ sealed class Alerts {
             || !a.Update(new[]{approval,error}) || a.Urgent != 2 || a.Update(new[]{error})
             || a.Update(new Tab[0]) || a.Badge != 0 || !a.Update(new[]{question}))
             throw new InvalidOperationException("Tray priority or chime transition failed");
+        var work = new Tab {State="work"};
+        var other = new Tab {State="work", Host=new IntPtr(2)};
+        foreach (var set in new[] {new Tab[0], new[]{reply}, new[]{question,reply}}) {
+            a.Update(set);
+            int badge = a.Badge;
+            if (a.Working != 0 || a.IconIndex != badge ||
+                a.Update(set.Concat(new[]{work,other})) || a.Working != 2 || a.IconIndex != badge+3 ||
+                a.Update(set.Concat(new[]{other})) || a.Working != 1 || a.IconIndex != badge+3 ||
+                a.Update(set) || a.IconIndex != badge)
+                throw new InvalidOperationException("Work indicator changed the badge or sound");
+        }
         using (var tray = new TrayIcons()) {
             if (tray.Images.Any(i => i.Width < 16)) throw new InvalidOperationException("Missing tray icon");
         }
-        Console.WriteLine("OK: tray icons, priority, new events, no duplicate chimes");
+        Console.WriteLine("OK: six tray states, work counts, priority, no duplicate chimes");
     }
 }
 
 sealed class TrayIcons : IDisposable {
-    public readonly Icon[] Images = new Icon[3];
+    public readonly Icon[] Images = new Icon[6];
     public TrayIcons() {
         int size = SystemInformation.SmallIconSize.Width;
         for (int i=0; i<Images.Length; i++) {
-            using (var file = Assembly.GetExecutingAssembly().GetManifestResourceStream("tray"+i+".ico"))
+            string name = (i < 3 ? "tray" : "trayWork") + (i % 3) + ".ico";
+            using (var file = Assembly.GetExecutingAssembly().GetManifestResourceStream(name))
                 Images[i] = new Icon(file, size, size);
         }
     }
@@ -76,9 +91,9 @@ sealed class Tray : IDisposable {
     }
     public void Update(IEnumerable<Tab> tabs) {
         bool signal = alerts.Update(tabs);
-        var image = icons.Images[alerts.Badge];
+        var image = icons.Images[alerts.IconIndex];
         if (icon.Icon != image) icon.Icon = image;
-        string text = String.Format("Вкладки Terminal · Требуют действия: {0} · Ответы: {1}", alerts.Urgent, alerts.Replies);
+        string text = String.Format("В работе: {0} · Нужны вы: {1} · Ответы: {2}", alerts.Working, alerts.Urgent, alerts.Replies);
         if (icon.Text != text) icon.Text = text;
         // SND_SYSTEM | SND_ALIAS | SND_NODEFAULT | SND_ASYNC. Respect the Windows sound scheme.
         if (signal && sound.Checked && !PlaySound("Notification.Default", IntPtr.Zero, 0x210003))

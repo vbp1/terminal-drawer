@@ -4,7 +4,7 @@ A slide-out tab switcher for Windows Terminal, with local status indicators for 
 
 Hover over the left edge of the active terminal below its tab bar. Click anywhere on a card to switch tabs. There are no close buttons on cards. Search, pin the drawer, or switch between **Внимание** (attention), **В работе** (working) and **Все** (all).
 
-The tray icon opens the drawer. Red means a question, approval or error; blue means a new reply. Red takes precedence. Right-click to toggle notification sounds or quit. Completed turns already present at startup are treated as seen. A new reply is marked seen after two seconds on the focused tab with recent desktop input. Errors have a separate acknowledgement button.
+The tray icon opens the drawer. A thick white frame means at least one tab across all Terminal windows is marked as working. A thin blue frame means none are. Hover for counts. Only new requests for attention trigger a sound, not changes to the frame. Red means a question, approval or error; blue means a new reply. Red takes precedence. Right-click to toggle notification sounds or quit. Completed turns already present at startup are treated as seen. A new reply is marked seen after two seconds on the focused tab with recent desktop input. Errors have a separate acknowledgement button.
 
 ## Build and check
 

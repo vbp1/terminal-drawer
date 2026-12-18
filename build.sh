@@ -14,7 +14,7 @@ win_temp=$(powershell.exe -NoProfile -NonInteractive -Command '[System.IO.Path]:
 tmp=$(wslpath -u "$win_temp")
 build=$(mktemp -d "$tmp/TerminalDrawer.XXXXXXXX")
 trap 'rm -rf -- "$build"' EXIT
-cp src/{Drawer.cs,Bridge.cs,Drawer.xaml,Status.cs,Tray.cs,tray0.ico,tray1.ico,tray2.ico,FreeHand.png,Claude.png,Codex.png,sessions.py} "$build/"
+cp src/{Drawer.cs,Bridge.cs,Drawer.xaml,Status.cs,Tray.cs,tray0.ico,tray1.ico,tray2.ico,trayWork0.ico,trayWork1.ico,trayWork2.ico,FreeHand.png,Claude.png,Codex.png,sessions.py} "$build/"
 cd "$build"
 refs=()
 for lib in PresentationCore PresentationFramework WindowsBase UIAutomationClient UIAutomationTypes; do
@@ -24,6 +24,7 @@ done
     /lib:'C:\Windows\Microsoft.NET\Framework64\v4.0.30319' /r:System.Xaml.dll "${refs[@]}" \
     /r:System.Web.Extensions.dll /resource:Drawer.xaml /resource:FreeHand.png /resource:Codex.png /resource:Claude.png \
     /r:System.Windows.Forms.dll /r:System.Drawing.dll /resource:tray0.ico /resource:tray1.ico /resource:tray2.ico \
+    /resource:trayWork0.ico /resource:trayWork1.ico /resource:trayWork2.ico \
     /resource:sessions.py /win32icon:tray0.ico /out:TerminalDrawer.exe Drawer.cs Status.cs Tray.cs Bridge.cs
 if [[ ${1-} == --check ]]; then ./TerminalDrawer.exe --check --distro "$WSL_DISTRO_NAME"; fi
 mkdir -p "$root/dist"
