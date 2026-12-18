@@ -14,9 +14,11 @@ sealed class Alerts {
     public int Replies {get; private set;}
     public int Badge {get {return Urgent > 0 ? 2 : Replies > 0 ? 1 : 0;}}
     public IntPtr Target {get; private set;}
+    public Tab DirectTab {get; private set;}
     public bool Update(IEnumerable<Tab> tabs) {
         Working = tabs.Count(t => t.Group == 2);
         var pending = tabs.Where(t => t.Attention).OrderBy(t => t.State == "done").ToList();
+        DirectTab = pending.Count == 1 ? pending[0] : null;
         var urgent = new HashSet<string>(pending.Where(t => t.State != "done").Select(t => t.Event + "/" + t.State));
         Urgent = urgent.Count;
         Replies = pending.Count(t => t.State == "done");
@@ -50,6 +52,26 @@ sealed class Alerts {
                 a.Update(set) || a.IconIndex != badge)
                 throw new InvalidOperationException("Incorrect dot priority, work count or sound");
         }
+        question.Host = error.Host = new IntPtr(1);
+        approval.Host = reply.Host = new IntPtr(2);
+        foreach (var single in new[]{reply,question,approval,error}) {
+            a.Update(new[]{work,other,single});
+            if (a.DirectTab != single || a.Target != single.Host)
+                throw new InvalidOperationException("Single attention card did not target its tab");
+        }
+        var secondReply = new Tab {Event="r2", State="done", Pending=true, Host=question.Host};
+        foreach (var set in new[]{new Tab[0], new[]{other,work}, new[]{reply,secondReply},
+                                  new[]{reply,question}, new[]{reply,approval}, new[]{question,approval}}) {
+            a.Update(set);
+            if (a.DirectTab != null) throw new InvalidOperationException("Expected the drawer");
+        }
+        error.Pending = false;
+        a.Update(new[]{reply,error});
+        if (a.DirectTab != reply) throw new InvalidOperationException("Acknowledged error blocked unread reply");
+        reply.Pending = false;
+        a.Update(new[]{reply,error});
+        if (a.DirectTab != null) throw new InvalidOperationException("Read reply targeted");
+        Console.WriteLine("OK: direct tray click only for one attention card, including an unread reply");
         using (var tray = new TrayIcons()) {
             if (tray.Images.Any(i => i.Width < 16)) throw new InvalidOperationException("Missing tray icon");
         }
@@ -79,13 +101,15 @@ sealed class Tray : IDisposable {
     [DllImport("winmm.dll", CharSet=CharSet.Unicode)]
     static extern bool PlaySound(string name, IntPtr module, uint flags);
 
-    public Tray(Action<IntPtr> open, Action quit) {
-        menu.Items.Add("Открыть панель", null, (s,e) => open(alerts.Target));
+    public IntPtr Target {get {return alerts.Target;}}
+    public Tab DirectTab {get {return alerts.DirectTab;}}
+    public Tray(Action<bool> open, Action quit) {
+        menu.Items.Add("Открыть панель", null, (s,e) => open(false));
         menu.Items.Add(sound);
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("Выйти из панели", null, (s,e) => quit());
         icon.ContextMenuStrip = menu;
-        icon.MouseClick += (s,e) => { if (e.Button == MouseButtons.Left) open(alerts.Target); };
+        icon.MouseClick += (s,e) => { if (e.Button == MouseButtons.Left) open(true); };
         icon.Text = "Вкладки Terminal";
         icon.Icon = icons.Images[0];
         icon.Visible = true;

@@ -37,8 +37,7 @@ static class Bindings {
         string pane = Guid.ParseExact(paneId, "D").ToString();
         var clock = Stopwatch.StartNew();
         do {
-            var windows = Native.Terminals();
-            var matches = windows.SelectMany(Tabs.Read).Where(t => t.Raw == title).ToList();
+            var matches = Tabs.ReadAll().Where(t => t.Raw == title).ToList();
             if (matches.Count == 1) {
                 var tab = matches[0];
                 var owner = Owner(tab.Host);

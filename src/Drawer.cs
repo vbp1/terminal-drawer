@@ -60,19 +60,82 @@ static class Tabs {
     static SelectionItemPattern Selection(AutomationElement el) {
         return (SelectionItemPattern)el.GetCurrentPattern(SelectionItemPattern.Pattern);
     }
-    static IEnumerable<AutomationElement> Elements(IntPtr hwnd) {
+    static readonly PropertyCondition InputSite = new PropertyCondition(
+        AutomationElement.ClassNameProperty, "Windows.UI.Input.InputSite.WindowClass");
+    static List<AutomationElement> Elements(IntPtr hwnd) {
         if (!Native.IsTerminal(hwnd)) throw new InvalidOperationException("Окно Terminal недоступно.");
-        return AutomationElement.FromHandle(hwnd).FindAll(TreeScope.Descendants, Item).Cast<AutomationElement>();
+        // A XAML popup hides the tab strip from a search rooted at the top-level window.
+        var input = AutomationElement.FromHandle(hwnd).FindFirst(TreeScope.Children, InputSite);
+        var site = input == null ? IntPtr.Zero : new IntPtr(input.Current.NativeWindowHandle);
+        if (site == IntPtr.Zero) throw new InvalidOperationException("Не найдена область ввода Terminal.");
+        return AutomationElement.FromHandle(site).FindAll(TreeScope.Descendants, Item).Cast<AutomationElement>().ToList();
     }
-    public static List<Tab> Read(IntPtr hwnd) {
-        var result = Elements(hwnd).Select(el => new Tab {
-            Host = hwnd, Id = Id(el), Raw = el.Current.Name, Selected = Selection(el).Current.IsSelected,
+    static List<Tab> Snapshot(IntPtr hwnd) {
+        var elements = Elements(hwnd);
+        if (elements.Count == 0) throw new InvalidOperationException("Windows не вернула ни одной вкладки.");
+        var result = elements.Select(el => new Tab {
+            Host = hwnd, Id = Id(el), Raw = el.Current.Name,
             Progress = el.FindFirst(TreeScope.Descendants, Progress) != null
         }).ToList();
-        if (result.Count == 0 || result.Select(t => t.Id).Distinct().Count() != result.Count || result.Count(t => t.Selected) != 1)
-            throw new InvalidOperationException("Не удалось определить вкладки Terminal.");
+        // Query the actual list once. The outer TabView reports a different RuntimeId,
+        // and polling individual IsSelected flags can span two different selections.
+        var list = TreeWalker.RawViewWalker.GetParent(elements[0]);
+        if (list == null) throw new InvalidOperationException("Список вкладок Terminal недоступен.");
+        var selection = (SelectionPattern)list.GetCurrentPattern(SelectionPattern.Pattern);
+        var selected = selection.Current.GetSelection().Select(Id).ToArray();
+        MarkSelection(result, selected);
+        return result;
+    }
+    static void MarkSelection(List<Tab> tabs, string[] selected) {
+        int unique = tabs.Select(t => t.Id).Distinct().Count();
+        int matches = tabs.Count(t => selected.Contains(t.Id));
+        if (tabs.Count == 0 || unique != tabs.Count || selected.Length != 1 || matches != 1)
+            throw new InvalidOperationException(String.Format(
+                "Вкладок: {0}, уникальных: {1}, выбрано: {2}, совпало: {3}. Ожидалась одна активная вкладка.",
+                tabs.Count, unique, selected.Length, matches));
+        foreach (var tab in tabs) tab.Selected = tab.Id == selected[0];
+    }
+    public static List<Tab> Read(IntPtr hwnd) {
+        var result = Snapshot(hwnd);
         Bindings.Load(hwnd, result);
         return result;
+    }
+    public static List<Tab> ReadAll() {
+        // A window or tab may disappear between enumeration and selection. Never
+        // combine a partial snapshot with a new one, or retry a user action.
+        for (int attempt = 0; ; attempt++) {
+            var tabs = new List<Tab>();
+            IntPtr current = IntPtr.Zero;
+            try {
+                foreach (var hwnd in Native.Terminals()) {
+                    current = hwnd;
+                    tabs.AddRange(Read(hwnd));
+                }
+                return tabs;
+            } catch (Exception ex) {
+                if (!(ex is InvalidOperationException || ex is ElementNotAvailableException)) throw;
+                if (attempt != 0) throw new InvalidOperationException(
+                    "Не удалось прочитать вкладки Terminal (окно " + current + ") после повтора. " + ex.Message, ex);
+                Thread.Sleep(80);
+            }
+        }
+    }
+    public static void CheckSelection() {
+        var tabs = new List<Tab> {new Tab {Id="A"}, new Tab {Id="B"}};
+        MarkSelection(tabs, new[]{"B"});
+        if (tabs[0].Selected || !tabs[1].Selected) throw new Exception("Wrong active tab");
+        foreach (var ids in new[]{new string[0], new[]{"A","B"}, new[]{"unknown"}}) {
+            try { MarkSelection(tabs, ids); }
+            catch (InvalidOperationException) { continue; }
+            throw new Exception("Inconsistent selection accepted");
+        }
+        tabs.Add(new Tab {Id="B"});
+        try { MarkSelection(tabs, new[]{"A"}); }
+        catch (InvalidOperationException) {
+            Console.WriteLine("OK: active tab, no selection, multiple selection, stale and duplicate IDs");
+            return;
+        }
+        throw new Exception("Duplicate tab ID accepted");
     }
     public static void Select(IntPtr hwnd, Tab tab) {
         var el = Elements(hwnd).SingleOrDefault(e => Id(e) == tab.Id);
@@ -81,12 +144,29 @@ static class Tabs {
         if (Native.GetForegroundWindow() != hwnd)
             throw new InvalidOperationException("Фокус перешёл в другое окно.");
         var selection = Selection(el);
-        selection.Select();
+        // Re-selecting the active Terminal tab can focus its header instead of the terminal.
+        if (!selection.Current.IsSelected) selection.Select();
         for (int i = 0; i < 15; i++) {
-            if (selection.Current.IsSelected) return;
+            if (selection.Current.IsSelected) {
+                RestoreInput(hwnd, el, selection);
+                return;
+            }
             Thread.Sleep(40);
         }
         throw new InvalidOperationException("Terminal не подтвердил переключение.");
+    }
+    static void RestoreInput(IntPtr hwnd, AutomationElement header, SelectionItemPattern selection) {
+        // Never steal focus from a search box, popup, or another window.
+        if (Native.GetForegroundWindow() != hwnd || !header.Current.HasKeyboardFocus) return;
+        var controls = AutomationElement.FromHandle(hwnd).FindAll(TreeScope.Descendants,
+            new PropertyCondition(AutomationElement.ClassNameProperty, "TermControl"))
+            .Cast<AutomationElement>().Where(c => !c.Current.IsOffscreen && c.Current.IsKeyboardFocusable).ToList();
+        if (!selection.Current.IsSelected || !header.Current.HasKeyboardFocus || Native.GetForegroundWindow() != hwnd) return;
+        if (controls.Count != 1)
+            throw new InvalidOperationException("Не удалось однозначно выбрать поле ввода Terminal.");
+        controls[0].SetFocus();
+        if (!controls[0].Current.HasKeyboardFocus && header.Current.HasKeyboardFocus)
+            throw new InvalidOperationException("Фокус остался на заголовке вкладки Terminal.");
     }
 }
 
@@ -196,7 +276,7 @@ sealed class Drawer {
     void Error(Exception e) {
         notice.Text = e.Message;
         notice.Visibility = Visibility.Visible;
-        Console.Error.WriteLine(e);
+        Console.Error.WriteLine("{0:O} {1}", DateTimeOffset.Now, e);
     }
     async void Refresh() {
         reading = true;
@@ -204,7 +284,7 @@ sealed class Drawer {
         var target = host;
         try {
             var snapshot = await Task.Run(() => new {
-                Tabs = Native.Terminals().SelectMany(Tabs.Read).ToList(), Sessions = bridge.Current
+                Tabs = Tabs.ReadAll(), Sessions = bridge.Current
             });
             if (request != generation || target != host || selecting) return;
             var foreground = Native.GetForegroundWindow();
@@ -306,18 +386,35 @@ sealed class Drawer {
         window.UpdateLayout();
         Slide(true);
     }
-    void OpenFromTray(IntPtr target) {
+    async void OpenFromTray(bool allowDirect) {
         if (selecting) return;
-        var windows = Native.Terminals();
-        if (!windows.Contains(target)) target = windows.FirstOrDefault();
-        if (target == IntPtr.Zero) { tray.Error("Нет открытых окон Windows Terminal."); return; }
-        if (Native.IsIconic(target)) Native.ShowWindow(target, 9); // SW_RESTORE
-        if (Native.GetForegroundWindow() != target && !Native.SetForegroundWindow(target)) {
-            tray.Error("Windows не разрешила перевести фокус в Terminal."); return;
-        }
-        Reset();
-        host = target;
-        fromTray = true;
+        selecting = true;
+        try {
+            Reset();
+            if (allowDirect) {
+                // The request may have been answered or moved since the last tray poll.
+                var current = await Task.Run(() => Tabs.ReadAll());
+                attention.Apply(current, bridge.Current, clock.ElapsedMilliseconds, false);
+                tray.Update(current);
+            }
+            var direct = allowDirect ? tray.DirectTab : null;
+            var windows = Native.Terminals();
+            var target = tray.Target;
+            if (!windows.Contains(target)) {
+                if (direct != null) throw new InvalidOperationException("Окно с запросом уже закрыто.");
+                target = windows.FirstOrDefault();
+            }
+            if (target == IntPtr.Zero) throw new InvalidOperationException("Нет открытых окон Windows Terminal.");
+            if (Native.IsIconic(target)) Native.ShowWindow(target, 9); // SW_RESTORE
+            if (Native.GetForegroundWindow() != target && !Native.SetForegroundWindow(target))
+                throw new InvalidOperationException("Windows не разрешила перевести фокус в Terminal.");
+            host = target;
+            if (direct == null) fromTray = true;
+            else await Task.Run(() => Tabs.Select(target, direct));
+        } catch (Exception e) {
+            Error(e);
+            tray.Error(e.Message);
+        } finally { selecting = false; nextWatch = 0; }
     }
     void Tick(object sender, EventArgs args) {
         try { bridge.Poll(); }
@@ -419,6 +516,7 @@ sealed class Drawer {
         Console.WriteLine("OK: focus, questions, acknowledgement, duplicate titles, filters");
     }
     void Check() {
+        Tabs.CheckSelection();
         Match.Check();
         Alerts.Check();
         CheckAttention();
