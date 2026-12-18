@@ -193,9 +193,9 @@ sealed class Drawer {
     double startX;
     long edgeSince, leftSince, nextPoll;
     int generation;
-    readonly Attention attention;
+    Attention attention;
     readonly Bridge bridge;
-    Exception bridgeError;
+    bool initialized;
     enum View { Attention, Work, All }
     View view = View.All;
     bool chooseDefault;
@@ -204,7 +204,7 @@ sealed class Drawer {
 
     Drawer(Bridge bridge) {
         this.bridge = bridge;
-        attention = new Attention(bridge.Current);
+        attention = new Attention(new Session[0]);
         using (var xaml = Assembly.GetExecutingAssembly().GetManifestResourceStream("Drawer.xaml"))
             window = (Window)XamlReader.Load(xaml);
         cards = Part<ItemsControl>("Cards"); search = Part<TextBox>("Search");
@@ -226,7 +226,7 @@ sealed class Drawer {
         cards.AddHandler(Button.ClickEvent, new RoutedEventHandler((s,e) => {
             var button = (Button)e.OriginalSource;
             var tab = (Tab)button.DataContext;
-            if ((string)button.Tag == "ack") { attention.Acknowledge(tab); tray.Update(allTabs); Filter(); }
+            if ((string)button.Tag == "ack") { attention.Acknowledge(tab); tray.Update(allTabs, bridge.Current); Filter(); }
             else Choose(tab);
         }));
         window.PreviewKeyDown += (s,e) => {
@@ -278,27 +278,35 @@ sealed class Drawer {
         notice.Visibility = Visibility.Visible;
         Console.Error.WriteLine("{0:O} {1}", DateTimeOffset.Now, e);
     }
+    void ApplyReport(List<Tab> current, bool focused, IntPtr foreground) {
+        var report = bridge.Current;
+        if (!initialized && report.Offline == null) {
+            attention = new Attention(report.Sessions);
+            initialized = true;
+        }
+        var health = Part<TextBlock>("Health");
+        health.Text = report.Warning;
+        health.Visibility = health.Text.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
+        attention.Apply(current, report.Sessions, clock.ElapsedMilliseconds, focused, foreground);
+        if (tray != null) tray.Update(current, report);
+    }
     async void Refresh() {
         reading = true;
         int request = generation;
         var target = host;
         try {
-            var snapshot = await Task.Run(() => new {
-                Tabs = Tabs.ReadAll(), Sessions = bridge.Current
-            });
+            var snapshot = await Task.Run(() => Tabs.ReadAll());
             if (request != generation || target != host || selecting) return;
             var foreground = Native.GetForegroundWindow();
-            attention.Apply(snapshot.Tabs, snapshot.Sessions, clock.ElapsedMilliseconds,
-                            Native.RecentlyActive(), foreground);
-            tray.Update(snapshot.Tabs);
+            ApplyReport(snapshot, Native.RecentlyActive(), foreground);
             refreshFailed = false;
-            var updated = snapshot.Tabs.Where(t=>t.Host == target).ToList();
+            var updated = snapshot.Where(t=>t.Host == target).ToList();
             // Keep the displayed objects for acknowledgement clicks until the list changes.
             if (updated.Count == tabs.Count && updated.Zip(tabs, (a,b) => a.Same(b)).All(v => v)) {
-                allTabs = snapshot.Tabs.Where(t=>t.Host != target).Concat(tabs).ToList();
+                allTabs = snapshot.Where(t=>t.Host != target).Concat(tabs).ToList();
                 return;
             }
-            allTabs = snapshot.Tabs;
+            allTabs = snapshot;
             tabs = updated;
             Filter();
         } catch (Exception e) {
@@ -394,8 +402,7 @@ sealed class Drawer {
             if (allowDirect) {
                 // The request may have been answered or moved since the last tray poll.
                 var current = await Task.Run(() => Tabs.ReadAll());
-                attention.Apply(current, bridge.Current, clock.ElapsedMilliseconds, false);
-                tray.Update(current);
+                ApplyReport(current, false, IntPtr.Zero);
             }
             var direct = allowDirect ? tray.DirectTab : null;
             var windows = Native.Terminals();
@@ -417,8 +424,6 @@ sealed class Drawer {
         } finally { selecting = false; nextWatch = 0; }
     }
     void Tick(object sender, EventArgs args) {
-        try { bridge.Poll(); }
-        catch (Exception e) { bridgeError = e; timer.Stop(); window.Close(); return; }
         if (selecting) return;
         var fg = Native.GetForegroundWindow();
         if (fg != self && (!Native.IsTerminal(fg) || fg != host)) {
@@ -474,7 +479,6 @@ sealed class Drawer {
         scale = HwndSource.FromHwnd(self).CompositionTarget.TransformToDevice.M11;
         using (tray = new Tray(OpenFromTray, window.Close)) {
             timer.Start(); app.Run(); timer.Stop();
-            if (bridgeError != null) throw new InvalidOperationException("WSL", bridgeError);
         }
     }
     void CheckAttention() {
@@ -542,7 +546,7 @@ sealed class Drawer {
         var windows = Native.Terminals();
         var target = windows.First();
         allTabs = Task.Run(() => windows.SelectMany(Tabs.Read).ToList()).GetAwaiter().GetResult();
-        attention.Apply(allTabs, bridge.Current, 0, false);
+        ApplyReport(allTabs, false, IntPtr.Zero);
         Console.WriteLine("Registered tabs: {0}, agent questions: {1}",allTabs.Count(t=>t.Pane!=null),allTabs.Count(t=>t.State=="question"));
         Console.WriteLine("Monitored windows: {0}, minimized: {1}, alerts: {2}", windows.Count,windows.Count(Native.IsIconic),allTabs.Count(t=>t.Attention));
         tabs = allTabs.Where(t=>t.Host==target).ToList();
@@ -632,7 +636,7 @@ sealed class Drawer {
             using (var mutex = new Mutex(true, check ? null : @"Local\TerminalDrawer.WSL", out owner)) {
                 if (!owner) return 0;
                 var app = new Application();
-                using (var bridge = new Bridge(distro)) {
+                using (var bridge = new Bridge(distro, check)) {
                     var drawer = new Drawer(bridge);
                     if (check) drawer.Check(); else drawer.Run(app);
                 }

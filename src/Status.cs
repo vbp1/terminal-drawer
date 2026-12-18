@@ -32,6 +32,8 @@ sealed class Tab {
     public string Title { get {return Topic ?? Raw;} }
     public string Status {get {
         switch (State) {
+            case "starting": return "Регистрация…";
+            case "unavailable": return "Статус недоступен";
             case "question": return "Ждёт ответа";
             case "approval": return "Нужно разрешение";
             case "error": return "Ошибка";

@@ -15,7 +15,7 @@ sealed class Alerts {
     public int Badge {get {return Urgent > 0 ? 2 : Replies > 0 ? 1 : 0;}}
     public IntPtr Target {get; private set;}
     public Tab DirectTab {get; private set;}
-    public bool Update(IEnumerable<Tab> tabs) {
+    public bool Update(IEnumerable<Tab> tabs, bool complete = true) {
         Working = tabs.Count(t => t.Group == 2);
         var pending = tabs.Where(t => t.Attention).OrderBy(t => t.State == "done").ToList();
         DirectTab = pending.Count == 1 ? pending[0] : null;
@@ -25,7 +25,9 @@ sealed class Alerts {
         Target = pending.Count == 0 ? IntPtr.Zero : pending[0].Host;
         // The initial scan establishes the baseline; only new events should chime.
         bool signal = previous != null && !urgent.IsSubsetOf(previous);
-        previous = urgent;
+        // Missing data is not proof that an alert has been resolved.
+        if (complete) previous = urgent;
+        else if (previous != null) previous.UnionWith(urgent);
         return signal;
     }
     public static void Check() {
@@ -40,6 +42,8 @@ sealed class Alerts {
             || !a.Update(new[]{approval,error}) || a.Urgent != 2 || a.Update(new[]{error})
             || a.Update(new Tab[0]) || a.Badge != 0 || !a.Update(new[]{question}))
             throw new InvalidOperationException("Tray priority or chime transition failed");
+        if (a.Update(new Tab[0],false) || a.DirectTab != null || a.Badge != 0 || a.Update(new[]{question}))
+            throw new InvalidOperationException("Reader outage retained a stale alert or repeated its sound");
         var work = new Tab {State="work"};
         var other = new Tab {State="work", Host=new IntPtr(2)};
         foreach (var set in new[] {new Tab[0], new[]{reply}, new[]{question,reply}}) {
@@ -114,11 +118,14 @@ sealed class Tray : IDisposable {
         icon.Icon = icons.Images[0];
         icon.Visible = true;
     }
-    public void Update(IEnumerable<Tab> tabs) {
-        bool signal = alerts.Update(tabs);
+    public void Update(IEnumerable<Tab> tabs, Report report) {
+        bool signal = alerts.Update(tabs, report.Offline == null && report.Issues.Length == 0);
         var image = icons.Images[alerts.IconIndex];
         if (icon.Icon != image) icon.Icon = image;
         string text = String.Format("В работе: {0} · Нужны вы: {1} · Ответы: {2}", alerts.Working, alerts.Urgent, alerts.Replies);
+        if (report.Offline != null) text = report.Offline;
+        else if (report.Issues.Length > 0) text = "Неполные данные · " + text;
+        if (text.Length > 63) text = text.Substring(0,62) + "…";
         if (icon.Text != text) icon.Text = text;
         // SND_SYSTEM | SND_ALIAS | SND_NODEFAULT | SND_ASYNC. Respect the Windows sound scheme.
         if (signal && sound.Checked && !PlaySound("Notification.Default", IntPtr.Zero, 0x210003))

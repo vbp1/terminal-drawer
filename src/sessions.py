@@ -11,6 +11,7 @@ import os
 import socket
 import stat
 import struct
+import time
 import uuid
 import signal
 from websockets.asyncio.client import unix_connect
@@ -41,34 +42,41 @@ def credentials(sock):
     return pid
 
 
-def claude_sessions():
+def claude_record(path):
+    try:
+        value = json.loads(path.read_text())
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"cannot read session record {path}: {exc}") from exc
+    pid = value.get("pid")
+    live = generation(pid)
+    if live is None or live != str(value.get("procStart")):
+        return None
+    identifier = value["sessionId"]
+    key = f"claude@wsl/{identifier}"
+    if str(uuid.UUID(identifier)) != identifier:
+        raise ValueError("Invalid Claude session ID")
+    if not isinstance(value.get("messagingSocketPath"), str):
+        raise ValueError(f"live Claude session has no messaging socket: {path}")
+    return {
+        "address": key,
+        "name": value.get("name"),
+        "cwd": value["cwd"],
+        "status": value.get("status"),
+        "pid": pid,
+        "generation": live,
+        "socket": value["messagingSocketPath"],
+    }
+
+
+def claude_sessions(issues):
     records = []
     for path in sorted(CLAUDE.glob("*.json")):
         try:
-            value = json.loads(path.read_text())
-        except (OSError, ValueError) as exc:
-            raise ValueError(f"cannot read session record {path}: {exc}") from exc
-        pid = value.get("pid")
-        live = generation(pid)
-        if live is None or live != str(value.get("procStart")):
-            continue
-        identifier = value["sessionId"]
-        key = f"claude@wsl/{identifier}"
-        if str(uuid.UUID(identifier)) != identifier:
-            raise ValueError("Invalid Claude session ID")
-        if not isinstance(value.get("messagingSocketPath"), str):
-            raise ValueError(f"live Claude session has no messaging socket: {path}")
-        records.append(
-            {
-                "address": key,
-                "name": value.get("name"),
-                "cwd": value["cwd"],
-                "status": value.get("status"),
-                "pid": pid,
-                "generation": live,
-                "socket": value["messagingSocketPath"],
-            }
-        )
+            record = claude_record(path)
+            if record:
+                records.append(record)
+        except Exception as exc:
+            problem(issues, "Claude", exc)  # Other registrations are independent.
     return records
 
 
@@ -120,7 +128,7 @@ class Codex:
             )
         )["thread"]
 
-    async def sessions(self):
+    async def sessions(self, issues):
         identifiers, cursor = [], None
         while True:
             params = {"limit": 100}
@@ -133,17 +141,29 @@ class Codex:
                 break
         records = []
         for identifier in identifiers:
-            value = await self.read(identifier)
-            records.append(
-                {
-                    "address": f"codex@wsl/{identifier}",
-                    "name": value.get("name"),
-                    "direct": value.get("canAcceptDirectInput") is True,
-                    "cwd": value["cwd"],
-                    "status": value["status"]["type"],
-                    "activeFlags": value["status"].get("activeFlags"),
-                }
-            )
+            try:
+                identifier = str(uuid.UUID(identifier))
+            except (AttributeError, TypeError, ValueError) as exc:
+                problem(issues, "Codex", exc)
+                continue
+            try:
+                value = await self.read(identifier)
+                records.append(
+                    {
+                        "address": f"codex@wsl/{identifier}",
+                        "name": value.get("name"),
+                        "direct": value.get("canAcceptDirectInput") is True,
+                        "cwd": value["cwd"],
+                        "status": value["status"]["type"],
+                        "activeFlags": value["status"].get("activeFlags"),
+                    }
+                )
+            except Exception as exc:
+                problem(issues, "Codex", exc)
+                # Keep the thread reserved even if its metadata could not be read.
+                records.append(
+                    {"address": f"codex@wsl/{identifier}", "unavailable": True}
+                )
         return records
 
 
@@ -223,7 +243,7 @@ async def describe(path):
     return record
 
 
-async def freehand_sessions():
+async def freehand_sessions(issues):
     root = (
         Path(os.environ.get("XDG_RUNTIME_DIR") or Path.home() / ".cache")
         / "freehand-live"
@@ -250,9 +270,12 @@ async def freehand_sessions():
         )
 
     for item in await asyncio.gather(
-        *(describe(p) for p in sorted(root.glob("*.sock")))
+        *(asyncio.wait_for(describe(p), 4) for p in sorted(root.glob("*.sock"))),
+        return_exceptions=True,
     ):
-        if item:
+        if isinstance(item, Exception):
+            problem(issues, "FreeHand", item)
+        elif item:
             key = item["address"]
             if key not in records or priority(item) > priority(records[key]):
                 records[key] = item
@@ -330,16 +353,19 @@ def codex_row(s, conn):
     return item
 
 
-async def codex_rows():
+async def codex_rows(issues):
     if not CODEX_SOCKET.exists():
         return []
     async with Codex() as client:
-        sessions = await client.sessions()
+        sessions = await client.sessions(issues)
     db = HOME / ".codex/thread_history_1.sqlite"
-    with closing(
-        sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=1)
-    ) as conn:
-        return [codex_row(s, conn) for s in sessions]
+    try:
+        db_conn = sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=1)
+    except sqlite3.Error as exc:
+        problem(issues, "Codex", exc)
+        return [unavailable(issues, s, "Codex") for s in sessions]
+    with closing(db_conn) as conn:
+        return [read_row(issues, "Codex", s, codex_row, conn) for s in sessions]
 
 
 @lru_cache(maxsize=64)
@@ -448,6 +474,10 @@ def freehand_row(s):
     return row(s, "FreeHand", ["𝓯 " + name, "𝓯 ? " + name], *state)
 
 
+class PendingStart(ValueError):
+    pass
+
+
 @lru_cache(maxsize=32)
 def claude_path(sid, pid, revision):
     with (HOME / ".claude/state/session-journal/events.jsonl").open() as f:
@@ -457,7 +487,7 @@ def claude_path(sid, pid, revision):
             if e["ev"] == "start" and e["session_id"] == sid and e["pid"] == pid
         ]
     if not starts or not starts[-1].get("transcript_path"):
-        raise ValueError("Claude Code: нет пути к сессии в журнале запуска")
+        raise PendingStart("Claude Code: нет пути к сессии в журнале запуска")
     path = Path(starts[-1]["transcript_path"]).resolve()
     if path.parent.parent != HOME / ".claude/projects" or path.name != sid + ".jsonl":
         raise ValueError("Claude Code: путь к сессии не совпадает с идентификатором")
@@ -499,8 +529,11 @@ def title_reader(sid):
 
 def claude_row(s):
     sid = s["address"].split("/")[1]
-    stamp = (HOME / ".claude/state/session-journal/events.jsonl").stat().st_mtime_ns
-    path = claude_path(sid, s["pid"], stamp)
+    try:
+        stamp = (HOME / ".claude/state/session-journal/events.jsonl").stat().st_mtime_ns
+        path = claude_path(sid, s["pid"], stamp)
+    except FileNotFoundError as exc:
+        raise PendingStart("Claude Code: нет журнала запуска") from exc
     topic = title_reader(sid).update(path, sid) if path.exists() else None
     name = topic or "Claude Code"
     titles = [name] + [ch + " " + name for ch in "✳⠂⠐◐◓◑◒"]
@@ -514,11 +547,83 @@ def claude_row(s):
     return row(s, "Claude", titles, *state)
 
 
+# No exception messages from RPCs, files or transcripts go into the log.
+def problem(issues, agent, exc):
+    location = exc.__traceback__
+    while location and location.tb_next:
+        location = location.tb_next
+    detail = str(exc) if isinstance(exc, PendingStart) else type(exc).__name__
+    if location:
+        detail += f" at {location.tb_frame.f_code.co_name}:{location.tb_lineno}"
+    issues.append(f"{agent}: {detail}")
+
+
+def unavailable(issues, s, agent, state="unavailable"):
+    item = dict(Id=s["address"], Agent=agent, Titles=[], State=state, Turn="")
+    if agent == "Codex":
+        item["Thread"] = str(uuid.UUID(s["address"].split("/")[1]))
+    elif "pid" in s:
+        try:
+            item["Pane"] = pane_id(s["pid"], s["generation"])
+        except (OSError, ValueError) as exc:
+            problem(issues, agent, exc)
+    return item
+
+
+# Keep polling instead of sleeping inside the scan while the start hook runs.
+waiting = {}
+
+
+def read_row(issues, agent, record, read, *args):
+    key = record["address"]
+    if record.get("unavailable"):
+        return unavailable(issues, record, agent)
+    try:
+        item = read(record, *args)
+    except PendingStart as exc:
+        now = time.monotonic()
+        if now - waiting.setdefault(key, now) < 5:
+            return unavailable(issues, record, agent, "starting")
+        problem(issues, agent, exc)
+    except Exception as exc:
+        problem(issues, agent, exc)
+    else:
+        waiting.pop(key, None)
+        return item
+    return unavailable(issues, record, agent)
+
+
+async def freehand_rows(issues):
+    records = await freehand_sessions(issues)
+    return [read_row(issues, "FreeHand", s, freehand_row) for s in records]
+
+
+async def claude_rows(issues):
+    records = claude_sessions(issues)
+    live = {s["address"] for s in records}
+    for key in waiting.keys() - live:
+        del waiting[key]
+    return [read_row(issues, "Claude", s, claude_row) for s in records]
+
+
 async def snapshot():
-    codex, freehand = await asyncio.gather(codex_rows(), freehand_sessions())
-    rows = codex + [freehand_row(s) for s in freehand]
-    rows.extend(claude_row(s) for s in claude_sessions())
-    return rows
+    issues = []
+
+    async def scan(agent, read):
+        try:
+            return await asyncio.wait_for(read(issues), 5)
+        except Exception as exc:
+            problem(issues, agent, exc)
+            return []
+
+    groups = await asyncio.gather(
+        scan("Codex", codex_rows),
+        scan("FreeHand", freehand_rows),
+        scan("Claude", claude_rows),
+    )
+    return dict(
+        Sessions=[row for group in groups for row in group], Issues=sorted(set(issues))
+    )
 
 
 async def run():

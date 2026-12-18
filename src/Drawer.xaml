@@ -95,6 +95,7 @@
         <Button DockPanel.Dock="Right" Name="Quit" FontSize="12" Content="Выйти" ToolTip="Завершить работу панели. Вкладки останутся открыты."/>
         <TextBlock VerticalAlignment="Center" Foreground="#A7B0C4" Text="Windows Terminal" FontSize="12"/>
       </DockPanel>
+      <TextBlock DockPanel.Dock="Top" Name="Health" Foreground="#FFCC86" TextWrapping="Wrap" Visibility="Collapsed" Margin="0,0,0,6"/>
       <TextBlock DockPanel.Dock="Top" Name="Notice" Foreground="#FFCC86" TextWrapping="Wrap"/>
       <ScrollViewer Name="Scroll" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" PanningMode="VerticalOnly">
         <ScrollViewer.Template>
