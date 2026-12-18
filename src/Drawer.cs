@@ -499,6 +499,25 @@ sealed class Drawer {
         if (!observe(20000,true).Pending) throw new InvalidOperationException("Error expired");
         track.Acknowledge(error);
         if (observe(21000,true).Attention) throw new InvalidOperationException("Error not acknowledged");
+        s.Agent = "Claude";
+        s.State = "limit";
+        track = new Attention(sessions);
+        var alerts = new Alerts();
+        var limit = observe(22000,false);
+        alerts.Update(new[]{limit});
+        if (!limit.Attention || alerts.Badge != 2 || alerts.DirectTab != limit || limit.ShowAck != Visibility.Collapsed)
+            throw new InvalidOperationException("Claude limit did not request attention");
+        if (!observe(25000,true).Pending || !observe(26999,true).Pending || !observe(27000,false).Pending
+            || !observe(28000,true).Pending || !observe(29999,true).Pending)
+            throw new InvalidOperationException("Limit dismissed without continuous focus");
+        var viewed = observe(30000,true);
+        alerts.Update(new[]{viewed});
+        if (viewed.Attention || viewed.Status != "Лимит исчерпан" || alerts.Badge != 0 || observe(32000,false).Pending)
+            throw new InvalidOperationException("Viewed limit still pending or status lost");
+        s.Turn = "3";
+        if (!alerts.Update(new[]{observe(33000,false)}) || alerts.Badge != 2)
+            throw new InvalidOperationException("New limit not reported");
+        Console.WriteLine("OK: Claude usage limit, uninterrupted focus, cleared badge, new limit");
         var duplicates = new List<Tab> { new Tab{Raw="sample"}, new Tab{Raw="sample"} };
         track.Apply(duplicates,sessions,0,false);
         if (duplicates.Any(t=>t.Agent!=null)) throw new InvalidOperationException("Duplicate tab matched");

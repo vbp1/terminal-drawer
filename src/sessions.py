@@ -385,6 +385,8 @@ def last_result(path, agent, revision):
                     return "idle", ""
                 elif e["type"] == "assistant":
                     if e.get("isApiErrorMessage"):
+                        if e.get("apiError") == "usage_limit_reached":
+                            return "limit", e["uuid"]
                         return "error", e["uuid"]
                     if e["message"].get("stop_reason") == "end_turn":
                         return "done", e["uuid"]

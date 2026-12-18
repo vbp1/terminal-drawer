@@ -35,6 +35,7 @@ sealed class Tab {
             case "question": return "Ждёт ответа";
             case "approval": return "Нужно разрешение";
             case "error": return "Ошибка";
+            case "limit": return "Лимит исчерпан";
             case "work": return "В работе";
             case "done": return Pending ? "Новый ответ" : "Завершено";
             case "stopped": return "Прервано";
@@ -58,7 +59,7 @@ sealed class Tab {
         }
         return icons[Agent];
     }}
-    public string Dot {get {return Group == 0 ? "#FFD078" : State == "error" ? "#FF9491" : Pending ? "#81DFAD" : State == "work" ? "#7BC6FF" : "#A9B2C8";}}
+    public string Dot {get {return Group == 0 ? "#FFD078" : (State == "error" || (State == "limit" && Pending)) ? "#FF9491" : Pending ? "#81DFAD" : State == "work" ? "#7BC6FF" : "#A9B2C8";}}
     public string Fill {get {return Selected ? "#21324D" : "#20232D";}}
     public string Outline {get {return Selected ? "#739FED" : "#303646";}}
     public bool Same(Tab other) {
@@ -95,12 +96,13 @@ sealed class Attention {
                 t.Agent == "FreeHand" ? session.Titles[0].Substring("𝓯 ".Length) : session.Titles[0]);
             t.State = t.Agent == "FreeHand" && t.Raw.StartsWith("𝓯 ? ", StringComparison.Ordinal) ? "question" : session.State;
             t.Event = session.Event;
-            if (t.State == "done" && t.Selected && focused && t.Host == foreground && !seen.Contains(t.Event)) {
+            bool clearOnView = t.State == "done" || t.State == "limit";
+            if (clearOnView && t.Selected && focused && t.Host == foreground && !seen.Contains(t.Event)) {
                 current = t.Id + "/" + t.Event;
                 if (current != viewing) since = now;
                 else if (now-since >= 2000) seen.Add(t.Event);
             }
-            t.Pending = (t.State == "done" || t.State == "error") && !seen.Contains(t.Event);
+            t.Pending = (clearOnView || t.State == "error") && !seen.Contains(t.Event);
         }
         viewing = current;
     }
