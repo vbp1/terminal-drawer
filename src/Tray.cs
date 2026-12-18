@@ -9,7 +9,7 @@ using System.Windows.Forms;
 sealed class Alerts {
     HashSet<string> previous;
     public int Working {get; private set;}
-    public int IconIndex {get {return Badge + (Working > 0 ? 3 : 0);}}
+    public int IconIndex {get {return Badge != 0 ? Badge : Working > 0 ? 3 : 0;}}
     public int Urgent {get; private set;}
     public int Replies {get; private set;}
     public int Badge {get {return Urgent > 0 ? 2 : Replies > 0 ? 1 : 0;}}
@@ -43,25 +43,26 @@ sealed class Alerts {
         foreach (var set in new[] {new Tab[0], new[]{reply}, new[]{question,reply}}) {
             a.Update(set);
             int badge = a.Badge;
+            int active = badge == 0 ? 3 : badge;
             if (a.Working != 0 || a.IconIndex != badge ||
-                a.Update(set.Concat(new[]{work,other})) || a.Working != 2 || a.IconIndex != badge+3 ||
-                a.Update(set.Concat(new[]{other})) || a.Working != 1 || a.IconIndex != badge+3 ||
+                a.Update(set.Concat(new[]{work,other})) || a.Working != 2 || a.IconIndex != active ||
+                a.Update(set.Concat(new[]{other})) || a.Working != 1 || a.IconIndex != active ||
                 a.Update(set) || a.IconIndex != badge)
-                throw new InvalidOperationException("Work indicator changed the badge or sound");
+                throw new InvalidOperationException("Incorrect dot priority, work count or sound");
         }
         using (var tray = new TrayIcons()) {
             if (tray.Images.Any(i => i.Width < 16)) throw new InvalidOperationException("Missing tray icon");
         }
-        Console.WriteLine("OK: six tray states, work counts, priority, no duplicate chimes");
+        Console.WriteLine("OK: four tray states, work counts, priority, no duplicate chimes");
     }
 }
 
 sealed class TrayIcons : IDisposable {
-    public readonly Icon[] Images = new Icon[6];
+    public readonly Icon[] Images = new Icon[4];
     public TrayIcons() {
         int size = SystemInformation.SmallIconSize.Width;
         for (int i=0; i<Images.Length; i++) {
-            string name = (i < 3 ? "tray" : "trayWork") + (i % 3) + ".ico";
+            string name = "tray" + i + ".ico";
             using (var file = Assembly.GetExecutingAssembly().GetManifestResourceStream(name))
                 Images[i] = new Icon(file, size, size);
         }

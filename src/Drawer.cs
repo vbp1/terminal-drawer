@@ -71,6 +71,7 @@ static class Tabs {
         }).ToList();
         if (result.Count == 0 || result.Select(t => t.Id).Distinct().Count() != result.Count || result.Count(t => t.Selected) != 1)
             throw new InvalidOperationException("Не удалось определить вкладки Terminal.");
+        Bindings.Load(hwnd, result);
         return result;
     }
     public static void Select(IntPtr hwnd, Tab tab) {
@@ -107,6 +108,7 @@ sealed class Drawer {
     readonly Border surface;
     readonly TranslateTransform motion;
     bool pinned, reading, selecting, prepared, moving, closing;
+    TimeSpan? clearFrameTime;
     long started;
     double startX;
     long edgeSince, leftSince, nextPoll;
@@ -153,7 +155,11 @@ sealed class Drawer {
                 e.Handled = true; Choose((Tab)cards.Items[0]);
             }
         };
-        window.Closed += delegate { timer.Stop(); CompositionTarget.Rendering -= Animate; };
+        window.Closed += delegate {
+            timer.Stop();
+            CompositionTarget.Rendering -= Animate;
+            CompositionTarget.Rendering -= FinishHide;
+        };
         timer.Tick += Tick;
     }
     void Filter() {
@@ -244,10 +250,25 @@ sealed class Drawer {
     void Reset() {
         generation++;
         edgeSince = leftSince = 0;
-        prepared = moving = closing = fromTray = false;
+        prepared = fromTray = false;
+        if (!window.IsVisible || clearFrameTime.HasValue) return;
         CompositionTarget.Rendering -= Animate;
-        window.Hide();
+        moving = closing = true;
         surface.CacheMode = null;
+        motion.X = -window.Width;
+        // Rendering runs before composition. Keep the window visible for one
+        // fully transparent frame so Show cannot replay the previous bitmap.
+        clearFrameTime = TimeSpan.MinValue;
+        CompositionTarget.Rendering += FinishHide;
+    }
+    void FinishHide(object sender, EventArgs args) {
+        var frame = ((RenderingEventArgs)args).RenderingTime;
+        if (clearFrameTime == TimeSpan.MinValue) clearFrameTime = frame;
+        if (clearFrameTime == frame) return;
+        CompositionTarget.Rendering -= FinishHide;
+        clearFrameTime = null;
+        window.Hide();
+        moving = closing = false;
     }
     void Slide(bool outward) {
         moving = true;
@@ -398,12 +419,14 @@ sealed class Drawer {
         Console.WriteLine("OK: focus, questions, acknowledgement, duplicate titles, filters");
     }
     void Check() {
+        Match.Check();
         Alerts.Check();
         CheckAttention();
         var windows = Native.Terminals();
         var target = windows.First();
         allTabs = Task.Run(() => windows.SelectMany(Tabs.Read).ToList()).GetAwaiter().GetResult();
         attention.Apply(allTabs, bridge.Current, 0, false);
+        Console.WriteLine("Registered tabs: {0}, agent questions: {1}",allTabs.Count(t=>t.Pane!=null),allTabs.Count(t=>t.State=="question"));
         Console.WriteLine("Monitored windows: {0}, minimized: {1}, alerts: {2}", windows.Count,windows.Count(Native.IsIconic),allTabs.Count(t=>t.Attention));
         tabs = allTabs.Where(t=>t.Host==target).ToList();
         Filter();
@@ -441,13 +464,18 @@ sealed class Drawer {
         Hide();
         CheckSlide(false);
         if (window.IsVisible) throw new InvalidOperationException("Drawer did not close");
+        Open();
+        CheckSlide(true);
+        CheckSlide(false, true); // Losing focus skips the slide-out.
+        if (window.IsVisible) throw new InvalidOperationException("Drawer did not reset");
     }
-    void CheckSlide(bool opening) {
+    void CheckSlide(bool opening, bool immediate = false) {
         var frame = new DispatcherFrame();
         int steps = 0;
         double previous = motion.X;
-        bool reversed = false;
+        bool reversed = false, clearFrame = false;
         EventHandler observe = delegate {
+            if (window.IsVisible && motion.X <= -window.Width) clearFrame = true;
             double delta = motion.X - previous;
             if (moving && Math.Abs(delta) > 0.01) {
                 if ((delta > 0) != opening) reversed = true;
@@ -459,14 +487,20 @@ sealed class Drawer {
         var watch = Stopwatch.StartNew();
         pump.Tick += delegate { if (!moving || watch.ElapsedMilliseconds > 2500) frame.Continue = false; };
         CompositionTarget.Rendering += observe;
+        if (immediate) Reset();
         pump.Start();
         Dispatcher.PushFrame(frame);
         pump.Stop();
         CompositionTarget.Rendering -= observe;
         Console.WriteLine("{0}: {1} steps, {2} ms", opening ? "Open" : "Close", steps, watch.ElapsedMilliseconds);
+        if (!opening && !clearFrame) throw new InvalidOperationException("Window hidden before the clear frame");
         if (moving || reversed || steps == 0) throw new InvalidOperationException("Slide check failed");
     }
     [STAThread] static int Main(string[] args) {
+        if (args.Length == 3 && args[0] == "--register") {
+            try { Bindings.Register(args[1],args[2]); return 0; }
+            catch (Exception e) { Console.Error.WriteLine(e.Message); return 1; }
+        }
         bool check = args.Length > 0 && args[0] == "--check";
         int i = check ? 1 : 0;
         try {

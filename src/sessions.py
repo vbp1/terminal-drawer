@@ -134,16 +134,16 @@ class Codex:
         records = []
         for identifier in identifiers:
             value = await self.read(identifier)
-            if value.get("canAcceptDirectInput") is True:
-                records.append(
-                    {
-                        "address": f"codex@wsl/{identifier}",
-                        "name": value.get("name"),
-                        "cwd": value["cwd"],
-                        "status": value["status"]["type"],
-                        "activeFlags": value["status"].get("activeFlags"),
-                    }
-                )
+            records.append(
+                {
+                    "address": f"codex@wsl/{identifier}",
+                    "name": value.get("name"),
+                    "direct": value.get("canAcceptDirectInput") is True,
+                    "cwd": value["cwd"],
+                    "status": value["status"]["type"],
+                    "activeFlags": value["status"].get("activeFlags"),
+                }
+            )
         return records
 
 
@@ -259,9 +259,34 @@ async def freehand_sessions():
     return list(records.values())
 
 
+def pane_id(pid, start):
+    # Read only WT_SESSION from the environment of the validated live owner.
+    try:
+        with open(f"/proc/{pid}/environ", "rb") as f:
+            value = next(
+                (
+                    item[11:]
+                    for item in f.read().split(b"\0")
+                    if item.startswith(b"WT_SESSION=")
+                ),
+                None,
+            )
+    except (FileNotFoundError, ProcessLookupError):
+        return None
+    if not value or generation(pid) != start:
+        return None
+    return str(uuid.UUID(value.decode("ascii")))
+
+
 def row(session, agent, titles, state, turn=""):
+    pane = pane_id(session["pid"], session["generation"]) if "pid" in session else None
     return dict(
-        Id=session["address"], Agent=agent, Titles=titles, State=state, Turn=str(turn)
+        Id=session["address"],
+        Agent=agent,
+        Titles=titles,
+        State=state,
+        Turn=str(turn),
+        Pane=pane,
     )
 
 
@@ -291,23 +316,30 @@ def codex_state(session, db):
     }[last[1]], last[0]
 
 
+def codex_row(s, conn):
+    project = Path(s["cwd"]).name
+    topic = " | ".join(part for part in (s.get("name"), project) if part) or "Codex"
+    aliases = []
+    # A bare directory is not enough evidence for matching a legacy tab.
+    if s.get("name") and s["direct"]:
+        aliases = [topic] + [f"{ch} {topic}" for ch in "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"]
+        aliases.extend(f"[ {mark} ] Action Required | {topic}" for mark in "!.")
+    item = row(s, "Codex", aliases, *codex_state(s, conn))
+    item["Topic"] = topic
+    item["Thread"] = str(uuid.UUID(s["address"].split("/")[1]))
+    return item
+
+
 async def codex_rows():
     if not CODEX_SOCKET.exists():
         return []
     async with Codex() as client:
         sessions = await client.sessions()
-    rows = []
     db = HOME / ".codex/thread_history_1.sqlite"
     with closing(
         sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=1)
     ) as conn:
-        for s in sessions:
-            if not s.get("name"):
-                continue
-            title = s["name"] + " | " + Path(s["cwd"]).name
-            titles = [title] + [f"{ch} {title}" for ch in "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"]
-            rows.append(row(s, "Codex", titles, *codex_state(s, conn)))
-    return rows
+        return [codex_row(s, conn) for s in sessions]
 
 
 @lru_cache(maxsize=64)
@@ -319,7 +351,16 @@ def last_result(path, agent, revision):
         while end:
             start = max(0, end - 16384)
             stream.seek(start)
-            parts = (stream.read(end - start) + tail).split(b"\n")
+            block = stream.read(end - start) + tail
+            parts = block.split(b"\n")
+            if end == revision[0] and not block.endswith(b"\n"):
+                # Discard the incomplete record, including its preceding chunks.
+                while len(parts) == 1 and start:
+                    earlier = max(0, start - 16384)
+                    stream.seek(earlier)
+                    parts = stream.read(start - earlier).split(b"\n")
+                    start = earlier
+                parts.pop()
             end = start
             tail = parts.pop(0) if start else b""
             for line in reversed(parts):
@@ -328,6 +369,10 @@ def last_result(path, agent, revision):
                 e = json.loads(line)
                 if agent == "FreeHand":
                     kind = e["kind"]
+                    if kind == "tool_call" and e.get("tool") == "request_user_input":
+                        return "question", e["ts"]
+                    if kind == "tool_result" and e.get("tool") == "request_user_input":
+                        return "idle", ""
                     if kind in ("user", "tool_call"):
                         return "idle", ""
                     if kind == "interrupt":
@@ -352,19 +397,52 @@ def result(path, agent):
     return last_result(path, agent, (stat.st_size, stat.st_mtime_ns))
 
 
-def freehand_row(s):
-    name = re.sub(r"[\x80-\x9f]", "", " ".join(s["name"].split()))
-    if len(name) > 80:  # FreeHand session.clip_title
+def clip_title(name):
+    if len(name) > 80:
         name = name[:79]
         if name.rfind(" ") > 40:
             name = name[: name.rfind(" ")]
         name = name.rstrip(" ,;:-") + "…"
+    return name
+
+
+@lru_cache(maxsize=32)
+def first_title(path, revision):
+    data = json.loads(path.read_bytes())
+    items = data["items"] if isinstance(data, dict) else data
+    for message in items:
+        if message.get("role") != "user":
+            continue
+        content = message.get("content") or ""
+        if isinstance(content, list):
+            content = "".join(
+                p["text"]
+                for p in content
+                if isinstance(p, dict) and isinstance(p.get("text"), str)
+            )
+        text = content.rsplit("</context>", 1)[-1].strip()
+        return clip_title(text.splitlines()[0]) if text else ""
+    return ""
+
+
+def freehand_row(s):
     directory = HOME / ".freehand/sessions" / s["address"].split("/")[1]
-    state = (
-        ("work", "")
-        if s["status"] != "idle"
-        else result(directory / "log/journal.jsonl", "FreeHand")
+    name = s.get("name")
+    transcript = directory / "transcript.json"
+    if not name and transcript.exists():
+        name = first_title(transcript, transcript.stat().st_mtime_ns)
+    name = re.sub(
+        r"\x1b\[[0-9;?<>=]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[()][A-Z0-9]|[\x00-\x08\x0b-\x1f\x7f]",
+        "",
+        name or "Freehand",
     )
+    name = clip_title(re.sub(r"[\x80-\x9f]", "", " ".join(name.split()))) or "Freehand"
+    journal = directory / "log/journal.jsonl"
+    state = result(journal, "FreeHand") if journal.exists() else ("idle", "")
+    if s["status"] != "idle" and state[0] != "question":
+        state = ("work", "")
+    elif s["status"] == "idle" and state[0] == "question":
+        state = ("idle", "")
     return row(s, "FreeHand", ["𝓯 " + name, "𝓯 ? " + name], *state)
 
 
@@ -436,7 +514,7 @@ def claude_row(s):
 
 async def snapshot():
     codex, freehand = await asyncio.gather(codex_rows(), freehand_sessions())
-    rows = codex + [freehand_row(s) for s in freehand if s["name"]]
+    rows = codex + [freehand_row(s) for s in freehand]
     rows.extend(claude_row(s) for s in claude_sessions())
     return rows
 

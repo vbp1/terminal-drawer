@@ -12,13 +12,17 @@ sealed class Session {
     public string State {get;set;}
     public string Turn {get;set;}
     public string[] Titles {get;set;}
+    public string Pane {get;set;}
+    public string Thread {get;set;}
+    public string Topic {get;set;}
     public string Event {get {return Id + ":" + State + ":" + Turn;}}
 
 }
 
 sealed class Tab {
     public IntPtr Host;
-    public string Id, Raw, Event, Topic;
+    public string Id, Raw, Event, Topic, Pane;
+    public bool Split;
     public string[] Aliases;
     public bool Selected, Progress, Pending;
     public string State = "idle", Agent;
@@ -58,7 +62,7 @@ sealed class Tab {
     public string Fill {get {return Selected ? "#21324D" : "#20232D";}}
     public string Outline {get {return Selected ? "#739FED" : "#303646";}}
     public bool Same(Tab other) {
-        return Id == other.Id && Title == other.Title && Selected == other.Selected && Progress == other.Progress
+        return Id == other.Id && Raw == other.Raw && Title == other.Title && Selected == other.Selected && Progress == other.Progress
             && Agent == other.Agent && Event == other.Event && Pending == other.Pending && State == other.State;
     }
 }
@@ -78,17 +82,17 @@ sealed class Attention {
     }
     public void Apply(List<Tab> tabs, Session[] sessions, long now, bool focused, IntPtr foreground = default(IntPtr)) {
         string current = null;
+        var resolved = Match.Resolve(tabs, sessions);
         foreach (var t in tabs) {
-            var matches = sessions.Where(s => s.Titles.Contains(t.Raw)).ToArray();
-            if (matches.Length != 1 || tabs.Count(b => matches[0].Titles.Contains(b.Raw)) != 1) {
+            Session session;
+            if (!resolved.TryGetValue(t, out session)) {
                 t.State = t.Progress ? "work" : "idle";
                 continue;
             }
-            var session = matches[0];
             t.Agent = session.Agent;
-            t.Aliases = session.Titles;
-            // The first alias is the stable topic; other aliases include title animations.
-            t.Topic = t.Agent == "FreeHand" ? session.Titles[0].Substring("𝓯 ".Length) : session.Titles[0];
+            t.Aliases = session.Titles.Contains(t.Raw) ? session.Titles : new[]{t.Raw};
+            t.Topic = session.Topic ?? (!session.Titles.Contains(t.Raw) ? t.Raw :
+                t.Agent == "FreeHand" ? session.Titles[0].Substring("𝓯 ".Length) : session.Titles[0]);
             t.State = t.Agent == "FreeHand" && t.Raw.StartsWith("𝓯 ? ", StringComparison.Ordinal) ? "question" : session.State;
             t.Event = session.Event;
             if (t.State == "done" && t.Selected && focused && t.Host == foreground && !seen.Contains(t.Event)) {

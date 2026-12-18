@@ -4,7 +4,7 @@ A slide-out tab switcher for Windows Terminal, with local status indicators for 
 
 Hover over the left edge of the active terminal below its tab bar. Click anywhere on a card to switch tabs. There are no close buttons on cards. Search, pin the drawer, or switch between **Внимание** (attention), **В работе** (working) and **Все** (all).
 
-The tray icon opens the drawer. A thick green frame means at least one tab across all Terminal windows is marked as working. A thin blue frame means none are. Hover for counts. Only new requests for attention trigger a sound, not changes to the frame. Red means a question, approval or error; blue means a new reply. Red takes precedence. Right-click to toggle notification sounds or quit. Completed turns already present at startup are treated as seen. A new reply is marked seen after two seconds on the focused tab with recent desktop input. Errors have a separate acknowledgement button.
+The tray icon opens the drawer. One dot at the bottom right shows the highest-priority state across all windows: red for a question, approval or error; blue for an unread reply; green for ongoing work. No dot means none of these. Hover for all counts. Only new requests for attention trigger a sound. Right-click to toggle notification sounds or quit. Completed turns already present at startup are treated as seen. A new reply is marked seen after two seconds on the focused tab with recent desktop input. Errors have a separate acknowledgement button.
 
 ## Build and check
 
@@ -26,6 +26,14 @@ If installed at `C:\Utils\TerminalDrawer\TerminalDrawer.exe`, add the following 
 ```bash
 if [[ $- == *i* && -n ${WT_SESSION-} && ${WSL_DISTRO_NAME-} == Ubuntu-22.04 ]]; then
     mkdir -p "$HOME/.local/state"
+    if [[ -t 1 && ${TERMINAL_DRAWER_PANE-} != "$WT_SESSION" ]]; then
+        read -r _td_nonce < /proc/sys/kernel/random/uuid
+        printf '\033]0;TD-%s\007' "$_td_nonce"
+        if /mnt/c/Utils/TerminalDrawer/TerminalDrawer.exe --register "$_td_nonce" "$WT_SESSION"; then
+            export TERMINAL_DRAWER_PANE="$WT_SESSION"
+        fi
+        unset _td_nonce
+    fi
     /usr/bin/setsid -f /mnt/c/Utils/TerminalDrawer/TerminalDrawer.exe --distro "$WSL_DISTRO_NAME" </dev/null >/dev/null 2>>"$HOME/.local/state/terminal-drawer.log"
 fi
 ```
@@ -39,9 +47,9 @@ The Windows app enumerates tabs through UI Automation. It pipes the embedded Pyt
 Agent integration depends on the local tools' session formats; it is not a universal terminal protocol:
 
 - FreeHand: the live session info socket and per-session journal.
-- Codex: the app-server control socket, loaded threads accepting direct input, and `thread_history_1.sqlite`. Tab titles must follow `name | directory`.
+- Codex: the app-server control socket, loaded threads and `thread_history_1.sqlite`. In the existing `[tui]` section of `~/.codex/config.toml`, set `terminal_title = ["activity", "thread-name", "project-name", "thread-id"]`. The suffix stays visible in Terminal, but not on a matched card. A short ID must uniquely identify one loaded thread. Legacy matching uses `name | directory` only for threads accepting direct input.
 - Claude Code: live session records, transcript title events and a **custom session-start journal** at `~/.claude/state/session-journal/events.jsonl`. This journal is not installed by the drawer. Each start record must contain `ev` (`start`), `session_id`, `pid` and `transcript_path`. The transcript must belong to that session under `~/.claude/projects/`.
 
-Matching requires a unique full title in both directions, allowing known title indicators. Duplicates and renamed tabs can remain unmatched. An unrelated tab with the same unique title can still be misidentified. Missing required data for a live session or incompatible formats can stop the reader; the drawer reports the error instead of continuing with stale alerts.
+On startup Bash briefly sets a random tab title. Registration associates the UI Automation runtime ID, window handle and Terminal process lifetime with the pane's `WT_SESSION` under `%LOCALAPPDATA%\TerminalDrawer\panes`. The next prompt restores the title. FreeHand and Claude Code use the live owner's `WT_SESSION`; reconnecting the drawer does not require renaming registered tabs. Multiple registered panes in one tab cannot be selected separately. Moving a tab to another window or suppressing application titles can invalidate registration. Existing unregistered tabs still require a unique title in both directions. Unrelated tabs with the same title can be misidentified in this mode. Missing required data for a live session or incompatible formats can stop the reader; the drawer reports the error instead of continuing with stale alerts.
 
 Agent names and logos identify the respective applications. This project is not affiliated with Microsoft, OpenAI or Anthropic.
