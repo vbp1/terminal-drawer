@@ -1,0 +1,95 @@
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Linq;
+using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Windows.Forms;
+
+sealed class Alerts {
+    HashSet<string> previous;
+    public int Urgent {get; private set;}
+    public int Replies {get; private set;}
+    public int Badge {get {return Urgent > 0 ? 2 : Replies > 0 ? 1 : 0;}}
+    public IntPtr Target {get; private set;}
+    public bool Update(IEnumerable<Tab> tabs) {
+        var pending = tabs.Where(t => t.Attention).OrderBy(t => t.State == "done").ToList();
+        var urgent = new HashSet<string>(pending.Where(t => t.State != "done").Select(t => t.Event + "/" + t.State));
+        Urgent = urgent.Count;
+        Replies = pending.Count(t => t.State == "done");
+        Target = pending.Count == 0 ? IntPtr.Zero : pending[0].Host;
+        // The initial scan establishes the baseline; only new events should chime.
+        bool signal = previous != null && !urgent.IsSubsetOf(previous);
+        previous = urgent;
+        return signal;
+    }
+    public static void Check() {
+        var a = new Alerts();
+        var reply = new Tab {Event="r", State="done", Pending=true};
+        var question = new Tab {Event="q", State="question"};
+        var approval = new Tab {Event="a", State="approval"};
+        var error = new Tab {Event="e", State="error", Pending=true};
+        if (a.Update(new[]{question}) || a.Badge != 2 || a.Update(new[]{reply}) || a.Badge != 1
+            || !a.Update(new[]{reply,question}) || a.Badge != 2 || a.Replies != 1
+            || a.Update(new[]{question,reply}) || !a.Update(new[]{approval,question,reply})
+            || !a.Update(new[]{approval,error}) || a.Urgent != 2 || a.Update(new[]{error})
+            || a.Update(new Tab[0]) || a.Badge != 0 || !a.Update(new[]{question}))
+            throw new InvalidOperationException("Tray priority or chime transition failed");
+        using (var tray = new TrayIcons()) {
+            if (tray.Images.Any(i => i.Width < 16)) throw new InvalidOperationException("Missing tray icon");
+        }
+        Console.WriteLine("OK: tray icons, priority, new events, no duplicate chimes");
+    }
+}
+
+sealed class TrayIcons : IDisposable {
+    public readonly Icon[] Images = new Icon[3];
+    public TrayIcons() {
+        int size = SystemInformation.SmallIconSize.Width;
+        for (int i=0; i<Images.Length; i++) {
+            using (var file = Assembly.GetExecutingAssembly().GetManifestResourceStream("tray"+i+".ico"))
+                Images[i] = new Icon(file, size, size);
+        }
+    }
+    public void Dispose() { foreach (var image in Images) image.Dispose(); }
+}
+
+sealed class Tray : IDisposable {
+    readonly TrayIcons icons = new TrayIcons();
+    readonly NotifyIcon icon = new NotifyIcon();
+    readonly ContextMenuStrip menu = new ContextMenuStrip();
+    readonly ToolStripMenuItem sound = new ToolStripMenuItem("Звук при запросе действия") {Checked=true, CheckOnClick=true};
+    readonly Alerts alerts = new Alerts();
+    [DllImport("winmm.dll", CharSet=CharSet.Unicode)]
+    static extern bool PlaySound(string name, IntPtr module, uint flags);
+
+    public Tray(Action<IntPtr> open, Action quit) {
+        menu.Items.Add("Открыть панель", null, (s,e) => open(alerts.Target));
+        menu.Items.Add(sound);
+        menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add("Выйти из панели", null, (s,e) => quit());
+        icon.ContextMenuStrip = menu;
+        icon.MouseClick += (s,e) => { if (e.Button == MouseButtons.Left) open(alerts.Target); };
+        icon.Text = "Вкладки Terminal";
+        icon.Icon = icons.Images[0];
+        icon.Visible = true;
+    }
+    public void Update(IEnumerable<Tab> tabs) {
+        bool signal = alerts.Update(tabs);
+        var image = icons.Images[alerts.Badge];
+        if (icon.Icon != image) icon.Icon = image;
+        string text = String.Format("Вкладки Terminal · Требуют действия: {0} · Ответы: {1}", alerts.Urgent, alerts.Replies);
+        if (icon.Text != text) icon.Text = text;
+        // SND_SYSTEM | SND_ALIAS | SND_NODEFAULT | SND_ASYNC. Respect the Windows sound scheme.
+        if (signal && sound.Checked && !PlaySound("Notification.Default", IntPtr.Zero, 0x210003))
+            Console.Error.WriteLine("Windows не воспроизвела сигнал Notification.Default.");
+    }
+    public void Error(string message) {
+        icon.Text = "Вкладки Terminal · Не удалось обновить статусы";
+        icon.ShowBalloonTip(4000, "Вкладки Terminal", message, ToolTipIcon.Error);
+    }
+    public void Dispose() {
+        icon.Visible = false;
+        icon.Dispose(); menu.Dispose(); icons.Dispose();
+    }
+}

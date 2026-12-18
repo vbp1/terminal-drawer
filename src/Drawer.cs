@@ -1,0 +1,496 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Linq;
+using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Windows;
+using System.Windows.Automation;
+using System.Windows.Controls;
+using System.Windows.Documents;
+using System.Windows.Input;
+using System.Windows.Interop;
+using System.Windows.Markup;
+using System.Windows.Media;
+using System.Windows.Threading;
+using Button = System.Windows.Controls.Button;
+
+static class Native {
+    [StructLayout(LayoutKind.Sequential)] public struct Point { public int X, Y; }
+    [StructLayout(LayoutKind.Sequential)] public struct Rect { public int Left, Top, Right, Bottom; }
+    [DllImport("user32")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32")] public static extern bool SetForegroundWindow(IntPtr hwnd);
+    [DllImport("user32")] public static extern bool GetCursorPos(out Point pt);
+    [DllImport("user32")] public static extern bool GetClientRect(IntPtr hwnd, out Rect rect);
+    [DllImport("user32")] public static extern bool ClientToScreen(IntPtr hwnd, ref Point pt);
+    [DllImport("user32", CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr hwnd, StringBuilder buf, int count);
+    [DllImport("user32")] public static extern short GetAsyncKeyState(int key);
+    [StructLayout(LayoutKind.Sequential)] struct LastInput {public uint Size, Time;}
+    [DllImport("user32")] static extern bool GetLastInputInfo(ref LastInput info);
+    public static bool RecentlyActive() {
+        var info = new LastInput { Size = (uint)Marshal.SizeOf(typeof(LastInput)) };
+        return GetLastInputInfo(ref info) && unchecked((uint)Environment.TickCount-info.Time) < 30000;
+    }
+    delegate bool WindowCallback(IntPtr hwnd, IntPtr unused);
+    [DllImport("user32", SetLastError=true)] static extern bool EnumWindows(WindowCallback callback, IntPtr unused);
+    [DllImport("user32")] static extern bool IsWindowVisible(IntPtr hwnd);
+    [DllImport("user32")] public static extern bool IsIconic(IntPtr hwnd);
+    [DllImport("user32")] public static extern bool ShowWindow(IntPtr hwnd, int command);
+    public static List<IntPtr> Terminals() {
+        var windows = new List<IntPtr>();
+        if (!EnumWindows((hwnd, unused) => {
+            if (IsWindowVisible(hwnd) && IsTerminal(hwnd)) windows.Add(hwnd);
+            return true;
+        }, IntPtr.Zero)) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+        return windows;
+    }
+    public static bool IsTerminal(IntPtr hwnd) {
+        var buf = new StringBuilder(128);
+        return GetClassName(hwnd, buf, buf.Capacity) > 0 && buf.ToString() == "CASCADIA_HOSTING_WINDOW_CLASS";
+    }
+}
+
+static class Tabs {
+    static readonly PropertyCondition Item = new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.TabItem);
+    static readonly PropertyCondition Progress = new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.ProgressBar);
+    static string Id(AutomationElement el) { return String.Join(".", el.GetRuntimeId()); }
+    static SelectionItemPattern Selection(AutomationElement el) {
+        return (SelectionItemPattern)el.GetCurrentPattern(SelectionItemPattern.Pattern);
+    }
+    static IEnumerable<AutomationElement> Elements(IntPtr hwnd) {
+        if (!Native.IsTerminal(hwnd)) throw new InvalidOperationException("Окно Terminal недоступно.");
+        return AutomationElement.FromHandle(hwnd).FindAll(TreeScope.Descendants, Item).Cast<AutomationElement>();
+    }
+    public static List<Tab> Read(IntPtr hwnd) {
+        var result = Elements(hwnd).Select(el => new Tab {
+            Host = hwnd, Id = Id(el), Raw = el.Current.Name, Selected = Selection(el).Current.IsSelected,
+            Progress = el.FindFirst(TreeScope.Descendants, Progress) != null
+        }).ToList();
+        if (result.Count == 0 || result.Select(t => t.Id).Distinct().Count() != result.Count || result.Count(t => t.Selected) != 1)
+            throw new InvalidOperationException("Не удалось определить вкладки Terminal.");
+        return result;
+    }
+    public static void Select(IntPtr hwnd, Tab tab) {
+        var el = Elements(hwnd).SingleOrDefault(e => Id(e) == tab.Id);
+        if (el == null || !(tab.Aliases ?? new[]{tab.Raw}).Contains(el.Current.Name))
+            throw new InvalidOperationException("Вкладка изменилась. Выберите её заново.");
+        if (Native.GetForegroundWindow() != hwnd)
+            throw new InvalidOperationException("Фокус перешёл в другое окно.");
+        var selection = Selection(el);
+        selection.Select();
+        for (int i = 0; i < 15; i++) {
+            if (selection.Current.IsSelected) return;
+            Thread.Sleep(40);
+        }
+        throw new InvalidOperationException("Terminal не подтвердил переключение.");
+    }
+}
+
+sealed class Drawer {
+    readonly Window window;
+    readonly ItemsControl cards;
+    readonly TextBox search;
+    readonly Button pin;
+    readonly TextBlock notice;
+    readonly ScrollViewer scroll;
+    readonly DispatcherTimer timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(60) };
+    readonly Stopwatch clock = Stopwatch.StartNew();
+    List<Tab> tabs = new List<Tab>();
+    List<Tab> allTabs = new List<Tab>();
+    Tray tray;
+    bool fromTray, refreshFailed;
+    IntPtr host, self;
+    double scale;
+    readonly Border surface;
+    readonly TranslateTransform motion;
+    bool pinned, reading, selecting, prepared, moving, closing;
+    long started;
+    double startX;
+    long edgeSince, leftSince, nextPoll;
+    int generation;
+    readonly Attention attention;
+    readonly Bridge bridge;
+    Exception bridgeError;
+    enum View { Attention, Work, All }
+    View view = View.All;
+    bool chooseDefault;
+    long nextWatch;
+    T Part<T>(string name) where T:class { return (T)window.FindName(name); }
+
+    Drawer(Bridge bridge) {
+        this.bridge = bridge;
+        attention = new Attention(bridge.Current);
+        using (var xaml = Assembly.GetExecutingAssembly().GetManifestResourceStream("Drawer.xaml"))
+            window = (Window)XamlReader.Load(xaml);
+        cards = Part<ItemsControl>("Cards"); search = Part<TextBox>("Search");
+        notice = Part<TextBlock>("Notice"); pin = Part<Button>("Pin"); scroll = Part<ScrollViewer>("Scroll");
+        surface = Part<Border>("Surface");
+        motion = (TranslateTransform)surface.RenderTransform;
+        search.TextChanged += delegate { Filter(); scroll.ScrollToTop(); };
+        pin.Click += delegate {
+            pinned = !pinned;
+            pin.Content = pinned ? "Открепить" : "Закрепить";
+        };
+        Part<Button>("Quit").Click += delegate { window.Close(); };
+        foreach (View value in Enum.GetValues(typeof(View))) {
+            var choice = value;
+            Part<Button>(value.ToString()).Click += delegate {
+                view = choice; Filter(); scroll.ScrollToTop();
+            };
+        }
+        cards.AddHandler(Button.ClickEvent, new RoutedEventHandler((s,e) => {
+            var button = (Button)e.OriginalSource;
+            var tab = (Tab)button.DataContext;
+            if ((string)button.Tag == "ack") { attention.Acknowledge(tab); tray.Update(allTabs); Filter(); }
+            else Choose(tab);
+        }));
+        window.PreviewKeyDown += (s,e) => {
+            if (e.Key == Key.Escape) { e.Handled = true; Hide(); }
+            if (e.Key == Key.Enter && search.IsKeyboardFocused && cards.Items.Count > 0) {
+                e.Handled = true; Choose((Tab)cards.Items[0]);
+            }
+        };
+        window.Closed += delegate { timer.Stop(); CompositionTarget.Rendering -= Animate; };
+        timer.Tick += Tick;
+    }
+    void Filter() {
+        string query = search.Text.Trim();
+        int count = tabs.Count(t => t.Attention);
+        if (chooseDefault && tabs.Count > 0) {
+            view = count > 0 ? View.Attention : View.All;
+            chooseDefault = false;
+        }
+        FilterButton(View.Attention, "Внимание", count);
+        FilterButton(View.Work, "В работе", tabs.Count(t => t.Group == 2));
+        FilterButton(View.All, "Все", tabs.Count);
+        var found = tabs.Where(t => (view == View.All || (view == View.Work ? t.Group == 2 : t.Attention))
+            && t.Title.IndexOf(query, StringComparison.CurrentCultureIgnoreCase) >= 0).OrderBy(t=>t.Group).ToArray();
+        int last = -1;
+        string[] names = {"Ждут ответа", "Работа завершилась", "В работе", "Остальные"};
+        foreach (var tab in found) {
+            tab.Section = last != tab.Group && view != View.Work ? names[tab.Group] : null;
+            last = tab.Group;
+        }
+        cards.ItemsSource = found;
+        Part<Run>("Count").Text = "  " + tabs.Count;
+        Part<TextBlock>("Hint").Visibility = search.Text.Length == 0 ? Visibility.Visible : Visibility.Hidden;
+        notice.Text = found.Length != 0 ? "" : tabs.Count == 0 ? "Читаю вкладки…" : query.Length != 0 ? "Ничего не найдено"
+            : view == View.Attention ? "Ничего не требует внимания" : "Нет активных задач";
+        notice.Visibility = notice.Text == "" ? Visibility.Collapsed : Visibility.Visible;
+    }
+    void FilterButton(View value, string name, int count) {
+        var button = Part<Button>(value.ToString());
+        button.Content = name + "  " + count;
+        button.Background = value == view ? (Brush)window.Resources["ActiveFilter"] : Brushes.Transparent;
+        button.Foreground = value == view ? Brushes.White : Brushes.LightSteelBlue;
+    }
+    void Error(Exception e) {
+        notice.Text = e.Message;
+        notice.Visibility = Visibility.Visible;
+        Console.Error.WriteLine(e);
+    }
+    async void Refresh() {
+        reading = true;
+        int request = generation;
+        var target = host;
+        try {
+            var snapshot = await Task.Run(() => new {
+                Tabs = Native.Terminals().SelectMany(Tabs.Read).ToList(), Sessions = bridge.Current
+            });
+            if (request != generation || target != host || selecting) return;
+            var foreground = Native.GetForegroundWindow();
+            attention.Apply(snapshot.Tabs, snapshot.Sessions, clock.ElapsedMilliseconds,
+                            Native.RecentlyActive(), foreground);
+            tray.Update(snapshot.Tabs);
+            refreshFailed = false;
+            var updated = snapshot.Tabs.Where(t=>t.Host == target).ToList();
+            // Keep the displayed objects for acknowledgement clicks until the list changes.
+            if (updated.Count == tabs.Count && updated.Zip(tabs, (a,b) => a.Same(b)).All(v => v)) {
+                allTabs = snapshot.Tabs.Where(t=>t.Host != target).Concat(tabs).ToList();
+                return;
+            }
+            allTabs = snapshot.Tabs;
+            tabs = updated;
+            Filter();
+        } catch (Exception e) {
+            attention.ResetView();
+            if (request == generation) {
+                tabs.Clear(); Filter();
+                if (!refreshFailed) { Error(e); tray.Error(e.Message); }
+                else notice.Text = e.Message;
+                refreshFailed = true;
+            }
+        } finally {
+            reading = false;
+            if (request == generation && edgeSince != 0) prepared = true;
+        }
+    }
+    async void Choose(Tab tab) {
+        if (selecting || closing || !tabs.Contains(tab)) return;
+        attention.ResetView();
+        var target = host;
+        selecting = true;
+        try {
+            if (Native.GetForegroundWindow() != target && (Native.GetForegroundWindow() != self || !Native.SetForegroundWindow(target)))
+                throw new InvalidOperationException("Не удалось вернуть фокус Terminal.");
+            await Task.Run(() => Tabs.Select(target, tab));
+            if (!pinned) Hide();
+        } catch (Exception e) { Error(e); }
+        finally { selecting = false; nextPoll = 0; }
+    }
+    void Reset() {
+        generation++;
+        edgeSince = leftSince = 0;
+        prepared = moving = closing = fromTray = false;
+        CompositionTarget.Rendering -= Animate;
+        window.Hide();
+        surface.CacheMode = null;
+    }
+    void Slide(bool outward) {
+        moving = true;
+        closing = !outward;
+        surface.CacheMode = new BitmapCache();
+        startX = motion.X;
+        started = -1;
+        CompositionTarget.Rendering -= Animate;
+        CompositionTarget.Rendering += Animate;
+    }
+    void Animate(object sender, EventArgs args) {
+        // Base position on monotonic time, not on WPF's predicted presentation time.
+        long now = clock.ElapsedMilliseconds;
+        if (started < 0) started = now;
+        double t = Math.Min(1, (now - started) / (closing ? 195.0 : 250.0));
+        double end = closing ? -window.Width : 0;
+        motion.X = startX + (end - startX) * t * t * (3 - 2 * t);
+        if (t < 1) return;
+        if (closing) { Reset(); return; }
+        CompositionTarget.Rendering -= Animate;
+        surface.CacheMode = null;
+        moving = false;
+    }
+    void Hide() {
+        if (closing) return;
+        if (Native.GetForegroundWindow() == self && Native.IsTerminal(host)) Native.SetForegroundWindow(host);
+        generation++;
+        Slide(false);
+    }
+    void Open() {
+        leftSince = 0;
+        scroll.ScrollToTop();
+        motion.X = -window.Width;
+        window.Show();
+        window.UpdateLayout();
+        Slide(true);
+    }
+    void OpenFromTray(IntPtr target) {
+        if (selecting) return;
+        var windows = Native.Terminals();
+        if (!windows.Contains(target)) target = windows.FirstOrDefault();
+        if (target == IntPtr.Zero) { tray.Error("Нет открытых окон Windows Terminal."); return; }
+        if (Native.IsIconic(target)) Native.ShowWindow(target, 9); // SW_RESTORE
+        if (Native.GetForegroundWindow() != target && !Native.SetForegroundWindow(target)) {
+            tray.Error("Windows не разрешила перевести фокус в Terminal."); return;
+        }
+        Reset();
+        host = target;
+        fromTray = true;
+    }
+    void Tick(object sender, EventArgs args) {
+        try { bridge.Poll(); }
+        catch (Exception e) { bridgeError = e; timer.Stop(); window.Close(); return; }
+        if (selecting) return;
+        var fg = Native.GetForegroundWindow();
+        if (fg != self && (!Native.IsTerminal(fg) || fg != host)) {
+            if (window.IsVisible || edgeSince != 0) Reset();
+            host = Native.IsTerminal(fg) ? fg : IntPtr.Zero;
+            edgeSince = 0;
+        }
+        if (fg != host || host == IntPtr.Zero || !Native.RecentlyActive()) attention.ResetView();
+        if (host == IntPtr.Zero) {
+            if (!reading && clock.ElapsedMilliseconds >= nextWatch) {
+                nextWatch = clock.ElapsedMilliseconds+1000; Refresh();
+            }
+            return;
+        }
+        Native.Rect rect; Native.Point mouse, origin = new Native.Point();
+        if (!Native.GetClientRect(host, out rect) || !Native.ClientToScreen(host, ref origin) || !Native.GetCursorPos(out mouse)) {
+            Reset(); return;
+        }
+        double x = (mouse.X-origin.X)/scale, y = (mouse.Y-origin.Y)/scale;
+        double width = Math.Min(362,rect.Right/scale), height = rect.Bottom/scale;
+        long now = clock.ElapsedMilliseconds;
+        if (width < 240 || height < 220) { if (window.IsVisible || edgeSince != 0) Reset(); return; }
+        if (moving) return;
+        if (!window.IsVisible) {
+            if (!fromTray && (x < 0 || x >= 9 || y < 42 || y >= height || Native.GetAsyncKeyState(1) < 0)) {
+                if (edgeSince != 0) Reset();
+                if (!reading && now >= nextWatch) { nextWatch = now+500; Refresh(); }
+                return;
+            }
+            // Use the hover delay to read and build the list, not to animate an empty window.
+            if (edgeSince == 0) {
+                generation++;
+                edgeSince = now;
+                search.Clear();
+                tabs.Clear();
+                chooseDefault = true;
+            }
+            if (!prepared && !reading) Refresh();
+            if ((!fromTray && now-edgeSince < 175) || !prepared) return;
+        }
+        window.Left = origin.X/scale; window.Top = origin.Y/scale;
+        window.Width = width; window.Height = height;
+        if (!window.IsVisible) { nextPoll = now + 1000; Open(); return; }
+        bool inside = x >= 0 && x < width && y >= 0 && y < height;
+        if (fromTray && (inside || Native.GetAsyncKeyState(1) < 0 || Native.GetAsyncKeyState(27) < 0)) fromTray = false;
+        if (inside || pinned || fromTray || (search.IsKeyboardFocused && fg == self)) leftSince = 0;
+        else if (leftSince == 0) leftSince = now;
+        else if (now-leftSince > 340) { Hide(); return; }
+        if (!reading && now >= nextPoll) { nextPoll = now + 1000; Refresh(); }
+    }
+    void Run(Application app) {
+        self = new WindowInteropHelper(window).EnsureHandle();
+        scale = HwndSource.FromHwnd(self).CompositionTarget.TransformToDevice.M11;
+        using (tray = new Tray(OpenFromTray, window.Close)) {
+            timer.Start(); app.Run(); timer.Stop();
+            if (bridgeError != null) throw new InvalidOperationException("WSL", bridgeError);
+        }
+    }
+    void CheckAttention() {
+        var s = new Session { Id="s", Agent="Codex", Titles=new[]{"sample"}, Turn="1", State="done" };
+        var sessions = new[]{s};
+        var track = new Attention(sessions);
+        Func<long,bool,Tab> observe = (now,focused) => {
+            var row = new Tab { Id="tab", Selected=true, Raw="sample" };
+            track.Apply(new List<Tab>{row}, sessions, now, focused);
+            return row;
+        };
+        if (observe(0,true).Pending) throw new InvalidOperationException("Old reply counted");
+        s.Turn = "2";
+        if (!observe(10,true).Pending || !observe(1900,true).Pending || !observe(2200,false).Pending
+            || !observe(8000,true).Pending || !observe(9999,true).Pending || observe(10000,true).Pending)
+            throw new InvalidOperationException("Focus interval failed");
+        s.State = "question";
+        if (!observe(11000,true).Attention || !observe(14000,true).Attention)
+            throw new InvalidOperationException("Question expired");
+        s.State = "error";
+        var error = observe(15000,true);
+        if (!observe(20000,true).Pending) throw new InvalidOperationException("Error expired");
+        track.Acknowledge(error);
+        if (observe(21000,true).Attention) throw new InvalidOperationException("Error not acknowledged");
+        var duplicates = new List<Tab> { new Tab{Raw="sample"}, new Tab{Raw="sample"} };
+        track.Apply(duplicates,sessions,0,false);
+        if (duplicates.Any(t=>t.Agent!=null)) throw new InvalidOperationException("Duplicate tab matched");
+        track.Apply(duplicates.Take(1).ToList(),new[]{s,s},0,false);
+        if (duplicates[0].Agent!=null) throw new InvalidOperationException("Duplicate session matched");
+        tabs = new List<Tab> {new Tab {Raw="Done", State="done", Pending=true}, new Tab {Raw="Busy", State="work"},
+                              new Tab {Raw="Approval", State="approval"}, new Tab {Raw="Idle"}};
+        chooseDefault = true; Filter();
+        if (view != View.Attention || cards.Items.Count != 2 || cards.Items[0] != tabs[2])
+            throw new InvalidOperationException("Wrong default or priority");
+        Part<Button>("Work").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        if (cards.Items.Count != 1 || cards.Items[0] != tabs[1]) throw new InvalidOperationException("Work filter failed");
+        tabs.RemoveAll(t=>t.Attention); chooseDefault = true; Filter();
+        if (view != View.All || cards.Items.Count != 2) throw new InvalidOperationException("Wrong empty default");
+        Console.WriteLine("OK: focus, questions, acknowledgement, duplicate titles, filters");
+    }
+    void Check() {
+        Alerts.Check();
+        CheckAttention();
+        var windows = Native.Terminals();
+        var target = windows.First();
+        allTabs = Task.Run(() => windows.SelectMany(Tabs.Read).ToList()).GetAwaiter().GetResult();
+        attention.Apply(allTabs, bridge.Current, 0, false);
+        Console.WriteLine("Monitored windows: {0}, minimized: {1}, alerts: {2}", windows.Count,windows.Count(Native.IsIconic),allTabs.Count(t=>t.Attention));
+        tabs = allTabs.Where(t=>t.Host==target).ToList();
+        Filter();
+        foreach (var group in tabs.Where(t => t.Agent != null).GroupBy(t=>t.Agent)) {
+            if (group.Any(t=>t.Icon==null)) throw new InvalidOperationException("Missing logo");
+            Console.WriteLine("{0}: {1}",group.Key,group.Count());
+        }
+        if (cards.Items.Count != tabs.Count) throw new InvalidOperationException("Missing cards");
+        search.Text = tabs[0].Title;
+        if (!cards.Items.Contains(tabs[0])) throw new InvalidOperationException("Search failed");
+        search.Clear();
+        Console.WriteLine("Tabs: {0}, selected: {1}, progress: {2}", tabs.Count, tabs.Count(t=>t.Selected), tabs.Count(t=>t.Progress));
+        // Exercise the real templates and animations off-screen, without taking focus.
+        window.Left = SystemParameters.VirtualScreenLeft - window.Width - 64;
+        window.Top = SystemParameters.VirtualScreenTop;
+        window.Height = 440;
+        Open();
+        CheckSlide(true);
+        if (cards.ItemContainerGenerator.ContainerFromIndex(0) == null)
+            throw new InvalidOperationException("First card missing after opening");
+        var bar = (System.Windows.Controls.Primitives.ScrollBar)scroll.Template.FindName("PART_VerticalScrollBar", scroll);
+        if (scroll.ScrollableHeight > 0) {
+            if (!bar.IsVisible || bar.ActualWidth > 13 || bar.Track == null || bar.Track.Thumb.ActualHeight <= 0)
+                throw new InvalidOperationException("Slim scrollbar not rendered");
+            scroll.ScrollToEnd();
+            window.UpdateLayout();
+            if (scroll.VerticalOffset < 1 || Math.Abs(bar.Value - scroll.ScrollableHeight) > 0.1)
+                throw new InvalidOperationException("Scrollbar offset mismatch");
+            Console.WriteLine("Scrollbar: {0} DIP, scrolled to {1:0}", bar.ActualWidth, bar.Value);
+        }
+        scroll.ScrollToTop();
+        window.Height = scroll.ExtentHeight + 330;
+        window.UpdateLayout();
+        if (bar.IsVisible) throw new InvalidOperationException("Scrollbar visible without overflow");
+        Hide();
+        CheckSlide(false);
+        if (window.IsVisible) throw new InvalidOperationException("Drawer did not close");
+    }
+    void CheckSlide(bool opening) {
+        var frame = new DispatcherFrame();
+        int steps = 0;
+        double previous = motion.X;
+        bool reversed = false;
+        EventHandler observe = delegate {
+            double delta = motion.X - previous;
+            if (moving && Math.Abs(delta) > 0.01) {
+                if ((delta > 0) != opening) reversed = true;
+                previous = motion.X;
+                steps++;
+            }
+        };
+        var pump = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(12) };
+        var watch = Stopwatch.StartNew();
+        pump.Tick += delegate { if (!moving || watch.ElapsedMilliseconds > 2500) frame.Continue = false; };
+        CompositionTarget.Rendering += observe;
+        pump.Start();
+        Dispatcher.PushFrame(frame);
+        pump.Stop();
+        CompositionTarget.Rendering -= observe;
+        Console.WriteLine("{0}: {1} steps, {2} ms", opening ? "Open" : "Close", steps, watch.ElapsedMilliseconds);
+        if (moving || reversed || steps == 0) throw new InvalidOperationException("Slide check failed");
+    }
+    [STAThread] static int Main(string[] args) {
+        bool check = args.Length > 0 && args[0] == "--check";
+        int i = check ? 1 : 0;
+        try {
+            string distro = null;
+            if (args.Length != i) {
+                if (args.Length != i+2 || args[i] != "--distro" ||
+                    !System.Text.RegularExpressions.Regex.IsMatch(args[i+1], @"\A[\w][\w.-]*\z"))
+                    throw new ArgumentException("TerminalDrawer.exe [--check] [--distro NAME]");
+                distro = args[i+1];
+            }
+            bool owner;
+            using (var mutex = new Mutex(true, check ? null : @"Local\TerminalDrawer.WSL", out owner)) {
+                if (!owner) return 0;
+                var app = new Application();
+                using (var bridge = new Bridge(distro)) {
+                    var drawer = new Drawer(bridge);
+                    if (check) drawer.Check(); else drawer.Run(app);
+                }
+            }
+            return 0;
+        } catch (Exception e) {
+            Console.Error.WriteLine(e);
+            if (!check) MessageBox.Show(e.GetBaseException().Message, "Terminal Drawer", MessageBoxButton.OK, MessageBoxImage.Error);
+            return 1;
+        }
+    }
+}
