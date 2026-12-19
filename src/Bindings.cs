@@ -85,6 +85,11 @@ static class Match {
         if (Resolve(tabs,agents).Count!=0) throw new InvalidOperationException("Duplicate pane claimed");
         a.Split=true; b.Pane="p2";
         if (Resolve(tabs,agents).ContainsKey(a)) throw new InvalidOperationException("Split tab claimed");
+        var native = new Session {Agent="Claude", Id="claude@windows/test", State="question", Titles=cc.Titles};
+        var other = new Tab {Raw="topic"};
+        if (Resolve(new List<Tab>{other},new[]{cc,native}).Count!=0 ||
+            Resolve(new List<Tab>{other,new Tab {Raw="topic"}},new[]{native}).Count!=0)
+            throw new InvalidOperationException("Ambiguous Windows Claude title claimed");
         const string id="018effff-0001-7123-8409-123456789012";
         var codex = new Session {Thread=id,Topic="project",Agent="Codex",State="question",Titles=new string[0]};
         var collision = new Session {Thread=id.Substring(0,29)+"1111111", Titles=new string[0]};

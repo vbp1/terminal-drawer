@@ -15,6 +15,8 @@ sealed class Session {
     public string Pane {get;set;}
     public string Thread {get;set;}
     public string Topic {get;set;}
+    public string Project {get;set;}
+    internal bool Preexisting;
     public string Event {get {return Id + ":" + State + ":" + Turn;}}
 
 }
@@ -27,6 +29,8 @@ sealed class Tab {
     public bool Selected, Progress, Pending;
     public string State = "idle", Agent;
     public string Section {get;set;}
+    public string Project {get;set;}
+    public Visibility ShowProject {get {return string.IsNullOrEmpty(Project) ? Visibility.Collapsed : Visibility.Visible;}}
     public int Group { get { return State == "question" || State == "approval" ? 0 : Pending ? 1 : State == "work" ? 2 : 3; } }
     public bool Attention {get {return Group < 2;}}
     public string Title { get {return Topic ?? Raw;} }
@@ -66,7 +70,7 @@ sealed class Tab {
     public string Outline {get {return Selected ? "#739FED" : "#303646";}}
     public bool Same(Tab other) {
         return Id == other.Id && Raw == other.Raw && Title == other.Title && Selected == other.Selected && Progress == other.Progress
-            && Agent == other.Agent && Event == other.Event && Pending == other.Pending && State == other.State;
+            && Agent == other.Agent && Project == other.Project && Event == other.Event && Pending == other.Pending && State == other.State;
     }
 }
 
@@ -93,9 +97,13 @@ sealed class Attention {
                 continue;
             }
             t.Agent = session.Agent;
+            t.Project = session.Project;
+            if (session.Preexisting) seen.Add(session.Event);
             t.Aliases = session.Titles.Contains(t.Raw) ? session.Titles : new[]{t.Raw};
             t.Topic = session.Topic ?? (!session.Titles.Contains(t.Raw) ? t.Raw :
                 t.Agent == "FreeHand" ? session.Titles[0].Substring("𝓯 ".Length) : session.Titles[0]);
+            if (t.Agent == "Codex" && t.Project != null && t.Topic.EndsWith(" | " + t.Project, StringComparison.Ordinal))
+                t.Topic = t.Topic.Substring(0, t.Topic.Length - t.Project.Length - 3);
             t.State = t.Agent == "FreeHand" && t.Raw.StartsWith("𝓯 ? ", StringComparison.Ordinal) ? "question" : session.State;
             t.Event = session.Event;
             bool clearOnView = t.State == "done" || t.State == "limit";

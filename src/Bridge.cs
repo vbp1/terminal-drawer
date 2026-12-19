@@ -26,22 +26,53 @@ sealed class Report {
         if (data == null || data.Offline != null || data.Issues == null || data.Issues.Any(string.IsNullOrEmpty)
             || data.Sessions == null || data.Sessions.Any(s => s == null || s.Titles == null || s.Id == null || s.State == null
                 || (s.Agent != "Claude" && s.Agent != "FreeHand" && s.Agent != "Codex")))
-            throw new InvalidDataException("WSL: неверный формат статусов.");
+            throw new InvalidDataException("Неверный формат статусов.");
         return data;
     }
 }
 
 sealed class Bridge : IDisposable {
+    readonly Reader wsl, windows;
+    public Bridge(string distro, bool check) {
+        wsl = new Reader(distro, check, null);
+        string root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "TerminalDrawer", "venv");
+        if (Directory.Exists(root)) windows = new Reader(null, check, Path.Combine(root, "Scripts", "python.exe"));
+    }
+    public Report Current { get {
+        var left = wsl.Current;
+        if (windows == null) return left;
+        var right = windows.Current;
+        if (left.Offline != null && right.Offline != null) return Report.Missing(left.Offline + " " + right.Offline);
+        return new Report {
+            Sessions = left.Sessions.Concat(right.Sessions).ToArray(),
+            Issues = Issues(left, "WSL").Concat(Issues(right, "Windows")).ToArray()
+        };
+    }}
+    static string[] Issues(Report report, string source) {
+        return report.Offline == null ? report.Issues.Select(i => source + " · " + i).ToArray() : new[]{source + ": " + report.Offline};
+    }
+    public void Dispose() {
+        try { wsl.Dispose(); }
+        finally { if (windows != null) windows.Dispose(); }
+    }
+}
+
+sealed class Reader : IDisposable {
     readonly CancellationTokenSource stop = new CancellationTokenSource();
     readonly Task monitor;
     readonly string distro;
-    volatile Report current = Report.Missing("Получаю статусы из WSL…");
+    readonly string python, host;
+    volatile Report current;
+    string[] existing;
     public Report Current {get {return current;}}
     static readonly string logDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "TerminalDrawer");
     string lastIssue = "";
 
-    public Bridge(string distro, bool check) {
+    public Reader(string distro, bool check, string python) {
         this.distro = distro;
+        this.python = python;
+        host = python == null ? "WSL" : "Windows";
+        current = Report.Missing("Получаю статусы из " + host + "…");
         // --check is strict: a degraded startup must never count as a successful test.
         if (check) Read(true);
         else monitor = Task.Run((Action)Supervise);
@@ -52,7 +83,7 @@ sealed class Bridge : IDisposable {
         string line = DateTimeOffset.Now.ToString("O") + " " + (issue == "" ? "Recovered" : issue);
         try {
             Directory.CreateDirectory(logDir);
-            string path = Path.Combine(logDir, "reader.log");
+            string path = Path.Combine(logDir, python == null ? "reader.log" : "windows-reader.log");
             if (File.Exists(path) && new FileInfo(path).Length > 1048576) {
                 File.Delete(path+".old");
                 File.Move(path,path+".old");
@@ -69,10 +100,10 @@ sealed class Bridge : IDisposable {
             catch (Exception e) {
                 if (stop.IsCancellationRequested) return;
                 if (current.Offline == null) delay = 1;
-                current = Report.Missing("Статусы WSL недоступны. Перезапускаю сборщик…");
+                current = Report.Missing("Статусы " + host + " недоступны. Перезапускаю сборщик…");
                 // Never log the raw subprocess output: it may contain session data.
                 string detail = e is TimeoutException || e is EndOfStreamException ? e.Message : e.GetType().Name;
-                LogChange("WSL: " + detail + "; retry in " + delay + "s");
+                LogChange(host + ": " + detail + "; retry in " + delay + "s");
                 if (stop.Token.WaitHandle.WaitOne(delay*1000)) return;
                 delay = Math.Min(delay*2,30);
             }
@@ -81,8 +112,9 @@ sealed class Bridge : IDisposable {
     void Read(bool check) {
         string distribution = distro == null ? "" : "--distribution " + distro + " ";
         var start = new ProcessStartInfo {
-            FileName = Path.Combine(Environment.SystemDirectory, "wsl.exe"),
-            Arguments = distribution + "--cd ~ --exec /usr/bin/python3 -B -u -",
+            FileName = python ?? Path.Combine(Environment.SystemDirectory, "wsl.exe"),
+            Arguments = python == null ? distribution + "--cd ~ --exec /usr/bin/python3 -B -u -" : "-I -B -u -X utf8 -",
+            WorkingDirectory = Environment.SystemDirectory,
             UseShellExecute = false, CreateNoWindow = true,
             RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,
             StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8
@@ -92,7 +124,7 @@ sealed class Bridge : IDisposable {
                 var errors = worker.StandardError.ReadToEndAsync();
                 using (var source = Assembly.GetExecutingAssembly().GetManifestResourceStream("sessions.py"))
                 using (var input = worker.StandardInput.BaseStream) {
-                    if (!source.CopyToAsync(input).Wait(15000,stop.Token)) throw new TimeoutException("Не удалось передать программу в WSL за 15 с.");
+                    if (!source.CopyToAsync(input).Wait(15000,stop.Token)) throw new TimeoutException("Не удалось передать программу сборщику за 15 с.");
                 }
                 int timeout = 15000;
                 while (!stop.IsCancellationRequested) {
@@ -106,6 +138,9 @@ sealed class Bridge : IDisposable {
                     }
                     var data = Report.Parse(line);
                     if (check && data.Issues.Length != 0) throw new InvalidDataException(string.Join("; ",data.Issues));
+                    // The readers may start at different times. Don't announce old replies from the slower one.
+                    if (existing == null) existing = data.Sessions.Where(s=>s.State=="done").Select(s=>s.Event).ToArray();
+                    foreach (var s in data.Sessions) s.Preexisting = existing.Contains(s.Event);
                     current = data;
                     if (check) return;
                     LogChange(string.Join("; ",data.Issues));

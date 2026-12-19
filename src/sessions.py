@@ -1,7 +1,7 @@
-"""Read-only WSL bridge. Send titles and status tokens, never conversation bodies."""
+"""Read-only WSL and Windows bridge. Send titles and status tokens, never conversation bodies."""
 
 import asyncio
-from contextlib import closing
+from contextlib import asynccontextmanager, closing
 from functools import lru_cache
 import json
 from pathlib import Path
@@ -14,14 +14,49 @@ import struct
 import time
 import uuid
 import signal
-from websockets.asyncio.client import unix_connect
+import subprocess
+
+WINDOWS = os.name == "nt"
+HOST = "windows" if WINDOWS else "wsl"
+if WINDOWS:
+    from websockets.asyncio.client import connect as websocket_connect
+else:
+    from websockets.asyncio.client import unix_connect
 
 HOME = Path.home()
-CODEX_SOCKET = HOME / ".codex/app-server-control/app-server-control.sock"
+CODEX_HOME = Path(os.environ.get("CODEX_HOME") or HOME / ".codex")
+CODEX_SOCKET = CODEX_HOME / "app-server-control/app-server-control.sock"
 CLAUDE = HOME / ".claude/sessions"
 
 
+def windows_generation(pid):
+    import ctypes
+    from ctypes import wintypes as w
+
+    if type(pid) is not int or not 0 < pid < 2**32:
+        raise ValueError("Invalid process ID")
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.restype = w.HANDLE
+    kernel.OpenProcess.argtypes = [w.DWORD, w.BOOL, w.DWORD]
+    kernel.GetProcessTimes.argtypes = [w.HANDLE] + [ctypes.POINTER(w.FILETIME)] * 4
+    kernel.CloseHandle.argtypes = [w.HANDLE]
+    handle = kernel.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        if ctypes.get_last_error() == 87:  # Process already exited.
+            return None
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        times = [w.FILETIME() for _ in range(4)]
+        if not kernel.GetProcessTimes(handle, *map(ctypes.byref, times)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return str((times[0].dwHighDateTime << 32) | times[0].dwLowDateTime)
+    finally:
+        kernel.CloseHandle(handle)
+
+
 def generation(pid):
+    if WINDOWS:
+        return windows_generation(pid)
     try:
         return (
             (Path("/proc") / str(pid) / "stat")
@@ -52,7 +87,7 @@ def claude_record(path):
     if live is None or live != str(value.get("procStart")):
         return None
     identifier = value["sessionId"]
-    key = f"claude@wsl/{identifier}"
+    key = f"claude@{HOST}/{identifier}"
     if str(uuid.UUID(identifier)) != identifier:
         raise ValueError("Invalid Claude session ID")
     if not isinstance(value.get("messagingSocketPath"), str):
@@ -84,11 +119,75 @@ class RpcError(Exception):
     pass
 
 
+@asynccontextmanager
+async def windows_socket():
+    # The native CLI forwards a WebSocket byte stream over stdio. Keep one
+    # proxy across polls; don't open a listening port or spawn a CLI per tick.
+    exe = CODEX_HOME / "packages/app-server-daemon/current/bin/codex.exe"
+    proc = await asyncio.create_subprocess_exec(
+        str(exe),
+        "app-server",
+        "proxy",
+        "--sock",
+        str(CODEX_SOCKET),
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
+        creationflags=subprocess.CREATE_NO_WINDOW,
+    )
+    loop = asyncio.get_running_loop()
+    client, relay = socket.socketpair()
+    relay.setblocking(False)
+    client.setblocking(False)
+
+    async def send():
+        try:
+            while data := await loop.sock_recv(relay, 65536):
+                proc.stdin.write(data)
+                await proc.stdin.drain()
+        finally:
+            proc.stdin.close()
+
+    async def receive():
+        try:
+            while data := await proc.stdout.read(65536):
+                await loop.sock_sendall(relay, data)
+        finally:
+            relay.close()
+
+    tasks = [asyncio.create_task(send()), asyncio.create_task(receive())]
+    try:
+        async with websocket_connect(
+            "ws://localhost",
+            sock=client,
+            proxy=None,
+            open_timeout=3,
+            close_timeout=0.25,
+            max_size=8_388_608,
+        ) as ws:
+            yield ws
+    finally:
+        for task in tasks:
+            task.cancel()
+        outcomes = await asyncio.gather(*tasks, return_exceptions=True)
+        relay.close()
+        client.close()
+        if proc.returncode is None:
+            proc.kill()
+        await proc.wait()
+        for outcome in outcomes:
+            if isinstance(outcome, Exception):
+                raise outcome
+
+
 class Codex:
     async def __aenter__(self):
-        self.ws = await unix_connect(
-            str(CODEX_SOCKET), open_timeout=5, max_size=8_388_608
+        self.transport = (
+            windows_socket()
+            if WINDOWS
+            else unix_connect(str(CODEX_SOCKET), open_timeout=5, max_size=8_388_608)
         )
+        self.ws = await self.transport.__aenter__()
         self.counter = 0
         try:
             await self.call(
@@ -97,12 +196,12 @@ class Codex:
             )
             await self.ws.send(json.dumps({"method": "initialized"}))
         except BaseException:
-            await self.ws.close()
+            await self.transport.__aexit__(None, None, None)
             raise
         return self
 
     async def __aexit__(self, *_):
-        await self.ws.close()
+        await self.transport.__aexit__(None, None, None)
 
     async def call(self, method, params):
         self.counter += 1
@@ -150,7 +249,7 @@ class Codex:
                 value = await self.read(identifier)
                 records.append(
                     {
-                        "address": f"codex@wsl/{identifier}",
+                        "address": f"codex@{HOST}/{identifier}",
                         "name": value.get("name"),
                         "direct": value.get("canAcceptDirectInput") is True,
                         "cwd": value["cwd"],
@@ -162,7 +261,7 @@ class Codex:
                 problem(issues, "Codex", exc)
                 # Keep the thread reserved even if its metadata could not be read.
                 records.append(
-                    {"address": f"codex@wsl/{identifier}", "unavailable": True}
+                    {"address": f"codex@{HOST}/{identifier}", "unavailable": True}
                 )
         return records
 
@@ -301,8 +400,36 @@ def pane_id(pid, start):
     return str(uuid.UUID(value.decode("ascii")))
 
 
+@lru_cache(maxsize=128)
+def project_name(cwd, interval):
+    # The first entry is the main worktree, even for a nested linked checkout.
+    proc = subprocess.run(
+        ["git", "-C", cwd, "worktree", "list", "--porcelain"],
+        capture_output=True,
+        timeout=2,
+        env={
+            **{k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
+            "LC_ALL": "C",
+        },
+        creationflags=subprocess.CREATE_NO_WINDOW if WINDOWS else 0,
+    )
+    if proc.returncode == 128 and proc.stderr.startswith(
+        b"fatal: not a git repository (or any of the parent directories): .git"
+    ):
+        return None
+    proc.check_returncode()
+    entry = proc.stdout.decode("utf-8").splitlines()[0]
+    if not entry.startswith("worktree "):
+        raise ValueError("Invalid Git worktree record")
+    return Path(entry.removeprefix("worktree ")).name
+
+
 def row(session, agent, titles, state, turn=""):
-    pane = pane_id(session["pid"], session["generation"]) if "pid" in session else None
+    pane = (
+        pane_id(session["pid"], session["generation"])
+        if not WINDOWS and "pid" in session
+        else None
+    )
     return dict(
         Id=session["address"],
         Agent=agent,
@@ -310,6 +437,7 @@ def row(session, agent, titles, state, turn=""):
         State=state,
         Turn=str(turn),
         Pane=pane,
+        cwd=session["cwd"],
     )
 
 
@@ -353,12 +481,33 @@ def codex_row(s, conn):
     return item
 
 
+native_client = None
+
+
+async def disconnect():
+    global native_client
+    if native_client is not None:
+        client, native_client = native_client, None
+        await client.__aexit__(None, None, None)
+
+
 async def codex_rows(issues):
+    global native_client
     if not CODEX_SOCKET.exists():
+        await disconnect()
         return []
-    async with Codex() as client:
-        sessions = await client.sessions(issues)
-    db = HOME / ".codex/thread_history_1.sqlite"
+    if WINDOWS:
+        try:
+            if native_client is None:
+                native_client = await Codex().__aenter__()
+            sessions = await native_client.sessions(issues)
+        except BaseException:
+            await disconnect()
+            raise
+    else:
+        async with Codex() as client:
+            sessions = await client.sessions(issues)
+    db = CODEX_HOME / "thread_history_1.sqlite"
     try:
         db_conn = sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=1)
     except sqlite3.Error as exc:
@@ -527,18 +676,36 @@ def title_reader(sid):
     return ClaudeTitle()
 
 
-def claude_row(s):
-    sid = s["address"].split("/")[1]
+def claude_transcript(sid, pid):
+    if WINDOWS:
+        # An interactive session has a registry record before the first turn.
+        root = (HOME / ".claude/projects").resolve()
+        paths = [path.resolve() for path in root.glob(f"*/{sid}.jsonl")]
+        if not paths:
+            return None
+        if (
+            len(paths) != 1
+            or paths[0].parent.parent != root
+            or paths[0].name != sid + ".jsonl"
+        ):
+            raise ValueError("Ambiguous or invalid Claude session path")
+        return paths[0]
     try:
         stamp = (HOME / ".claude/state/session-journal/events.jsonl").stat().st_mtime_ns
-        path = claude_path(sid, s["pid"], stamp)
+        return claude_path(sid, pid, stamp)
     except FileNotFoundError as exc:
         raise PendingStart("Claude Code: нет журнала запуска") from exc
-    topic = title_reader(sid).update(path, sid) if path.exists() else None
+
+
+def claude_row(s):
+    sid = s["address"].split("/")[1]
+    path = claude_transcript(sid, s["pid"])
+    recorded = path is not None and path.exists()
+    topic = title_reader(sid).update(path, sid) if recorded else None
     name = topic or "Claude Code"
     titles = [name] + [ch + " " + name for ch in "✳⠂⠐◐◓◑◒"]
     if s["status"] == "idle":
-        state = result(path, "Claude") if path.exists() else ("idle", "")
+        state = result(path, "Claude") if recorded else ("idle", "")
     else:
         state = (
             {"waiting": "question", "busy": "work", "shell": "work"}[s["status"]],
@@ -562,7 +729,7 @@ def unavailable(issues, s, agent, state="unavailable"):
     item = dict(Id=s["address"], Agent=agent, Titles=[], State=state, Turn="")
     if agent == "Codex":
         item["Thread"] = str(uuid.UUID(s["address"].split("/")[1]))
-    elif "pid" in s:
+    elif not WINDOWS and "pid" in s:
         try:
             item["Pane"] = pane_id(s["pid"], s["generation"])
         except (OSError, ValueError) as exc:
@@ -616,23 +783,48 @@ async def snapshot():
             problem(issues, agent, exc)
             return []
 
-    groups = await asyncio.gather(
-        scan("Codex", codex_rows),
-        scan("FreeHand", freehand_rows),
-        scan("Claude", claude_rows),
-    )
-    return dict(
-        Sessions=[row for group in groups for row in group], Issues=sorted(set(issues))
-    )
+    scans = [scan("Codex", codex_rows), scan("Claude", claude_rows)]
+    if not WINDOWS:
+        scans.append(scan("FreeHand", freehand_rows))
+    rows = [item for group in await asyncio.gather(*scans) for item in group]
+    directories = set()
+    for item in rows:
+        if "cwd" not in item:
+            continue
+        cwd = item["cwd"]
+        if not isinstance(cwd, str) or not Path(cwd).is_absolute():
+            problem(issues, "Git", ValueError("Expected an absolute working directory"))
+            del item["cwd"]
+            continue
+        directories.add(cwd)
+
+    async def resolve(cwd):
+        try:
+            return cwd, await asyncio.to_thread(
+                project_name, cwd, int(time.monotonic() // 30)
+            )
+        except Exception as exc:
+            problem(issues, "Git", exc)
+            return cwd, None
+
+    projects = dict(await asyncio.gather(*(resolve(cwd) for cwd in directories)))
+    for item in rows:
+        if "cwd" in item:
+            item["Project"] = projects[item.pop("cwd")]
+    return dict(Sessions=rows, Issues=sorted(set(issues)))
 
 
 async def run():
     # Exit with the reader; never leave a background WSL poller after closing the UI.
-    signal.signal(signal.SIGPIPE, signal.SIG_DFL)
-    while True:
-        rows = await asyncio.wait_for(snapshot(), 6)
-        print(json.dumps(rows, ensure_ascii=True), flush=True)
-        await asyncio.sleep(1)
+    if not WINDOWS:
+        signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+    try:
+        while True:
+            rows = await asyncio.wait_for(snapshot(), 9)
+            print(json.dumps(rows, ensure_ascii=True), flush=True)
+            await asyncio.sleep(1)
+    finally:
+        await disconnect()
 
 
 if __name__ == "__main__":

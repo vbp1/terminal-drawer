@@ -195,7 +195,6 @@ sealed class Drawer {
     int generation;
     Attention attention;
     readonly Bridge bridge;
-    bool initialized;
     enum View { Attention, Work, All }
     View view = View.All;
     bool chooseDefault;
@@ -253,7 +252,8 @@ sealed class Drawer {
         FilterButton(View.Work, "В работе", tabs.Count(t => t.Group == 2));
         FilterButton(View.All, "Все", tabs.Count);
         var found = tabs.Where(t => (view == View.All || (view == View.Work ? t.Group == 2 : t.Attention))
-            && t.Title.IndexOf(query, StringComparison.CurrentCultureIgnoreCase) >= 0).OrderBy(t=>t.Group).ToArray();
+            && (t.Title.IndexOf(query, StringComparison.CurrentCultureIgnoreCase) >= 0
+                || (t.Project ?? "").IndexOf(query, StringComparison.CurrentCultureIgnoreCase) >= 0)).OrderBy(t=>t.Group).ToArray();
         int last = -1;
         string[] names = {"Ждут ответа", "Работа завершилась", "В работе", "Остальные"};
         foreach (var tab in found) {
@@ -280,10 +280,6 @@ sealed class Drawer {
     }
     void ApplyReport(List<Tab> current, bool focused, IntPtr foreground) {
         var report = bridge.Current;
-        if (!initialized && report.Offline == null) {
-            attention = new Attention(report.Sessions);
-            initialized = true;
-        }
         var health = Part<TextBlock>("Health");
         health.Text = report.Warning;
         health.Visibility = health.Text.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
@@ -491,6 +487,13 @@ sealed class Drawer {
             return row;
         };
         if (observe(0,true).Pending) throw new InvalidOperationException("Old reply counted");
+        track = new Attention(new Session[0]);
+        s.Preexisting = true;
+        s.Topic = "sample | project"; s.Project = "project";
+        var attached = observe(0,true);
+        if (attached.Pending || attached.Project!="project" || attached.Title!="sample")
+            throw new InvalidOperationException("Late reader startup or project title failed");
+        s.Preexisting = false;
         s.Turn = "2";
         if (!observe(10,true).Pending || !observe(1900,true).Pending || !observe(2200,false).Pending
             || !observe(8000,true).Pending || !observe(9999,true).Pending || observe(10000,true).Pending)
@@ -547,6 +550,9 @@ sealed class Drawer {
         var target = windows.First();
         allTabs = Task.Run(() => windows.SelectMany(Tabs.Read).ToList()).GetAwaiter().GetResult();
         ApplyReport(allTabs, false, IntPtr.Zero);
+        Console.WriteLine("Linked tabs: {0}, projects: {1}", allTabs.Count(t=>t.Agent!=null), allTabs.Count(t=>t.Project!=null));
+        foreach (var group in allTabs.Where(t=>t.Agent!=null).GroupBy(t=>t.Agent))
+            Console.WriteLine("Linked {0}: {1}",group.Key,group.Count());
         Console.WriteLine("Registered tabs: {0}, agent questions: {1}",allTabs.Count(t=>t.Pane!=null),allTabs.Count(t=>t.State=="question"));
         Console.WriteLine("Monitored windows: {0}, minimized: {1}, alerts: {2}", windows.Count,windows.Count(Native.IsIconic),allTabs.Count(t=>t.Attention));
         tabs = allTabs.Where(t=>t.Host==target).ToList();
@@ -556,6 +562,10 @@ sealed class Drawer {
             Console.WriteLine("{0}: {1}",group.Key,group.Count());
         }
         if (cards.Items.Count != tabs.Count) throw new InvalidOperationException("Missing cards");
+        foreach (var card in tabs.Where(t=>t.Project!=null)) {
+            search.Text = card.Project;
+            if (!cards.Items.Contains(card)) throw new InvalidOperationException("Project search failed");
+        }
         search.Text = tabs[0].Title;
         if (!cards.Items.Contains(tabs[0])) throw new InvalidOperationException("Search failed");
         search.Clear();
