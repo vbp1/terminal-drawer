@@ -247,6 +247,10 @@ class Codex:
                 continue
             try:
                 value = await self.read(identifier)
+                # Subagents have no terminal tab and can outlive their worktree.
+                source = value["source"]
+                if isinstance(source, dict) and "subAgent" in source:
+                    continue
                 records.append(
                     {
                         "address": f"codex@{HOST}/{identifier}",

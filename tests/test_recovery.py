@@ -97,13 +97,31 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await reader.snapshot(), dict(Sessions=[], Issues=[]))
         self.assertFalse(reader.waiting)
 
+    async def test_skip_subagent_with_removed_worktree(self):
+        client = reader.Codex()
+        client.call = AsyncMock(return_value=dict(data=[str(uuid.uuid4()), self.sid]))
+        client.read = AsyncMock(
+            side_effect=[
+                dict(
+                    source={"subAgent": "review"},
+                    cwd="/removed",
+                    status=dict(type="idle"),
+                ),
+                dict(source="vscode", cwd="/", status=dict(type="active")),
+            ]
+        )
+        issues = []
+        records = await client.sessions(issues)
+        self.assertEqual(issues, [])
+        self.assertEqual([r["address"] for r in records], ["codex@wsl/" + self.sid])
+
     async def test_bad_thread_keeps_siblings(self):
         client = reader.Codex()
         client.call = AsyncMock(return_value=dict(data=[self.sid, str(uuid.uuid4())]))
         client.read = AsyncMock(
             side_effect=[
                 ValueError("invalid"),
-                dict(cwd="/", status=dict(type="active")),
+                dict(source="cli", cwd="/", status=dict(type="active")),
             ]
         )
         issues = []
