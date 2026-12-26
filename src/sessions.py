@@ -82,6 +82,9 @@ def claude_record(path):
         value = json.loads(path.read_text())
     except (OSError, ValueError) as exc:
         raise ValueError(f"cannot read session record {path}: {exc}") from exc
+    # Background Claude SDK runs have no terminal tab or WSL start event.
+    if not WINDOWS and value.get("entrypoint") == "sdk-cli":
+        return None
     pid = value.get("pid")
     live = generation(pid)
     if live is None or live != str(value.get("procStart")):

@@ -67,6 +67,13 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
         )
         return report["Issues"]
 
+    async def test_skip_claude_sdk_without_registration(self):
+        self.register(self.path)
+        sdk = dict(self.record, sessionId=str(uuid.uuid4()), entrypoint="sdk-cli")
+        (self.registry / "sdk.json").write_text(json.dumps(sdk))
+        await self.scan("work", 0)
+        self.assertFalse(reader.waiting)
+
     async def test_delayed_registration(self):
         await self.scan("starting", 0)
         reader.waiting["claude@wsl/" + self.sid] -= 6
