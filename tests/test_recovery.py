@@ -122,6 +122,34 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(issues, [])
         self.assertEqual([r["address"] for r in records], ["codex@wsl/" + self.sid])
 
+    async def test_polling_refreshes_active_and_forgets_unloaded_threads(self):
+        client = reader.Codex()
+        hidden = str(uuid.uuid4())
+        client.call = AsyncMock(return_value=dict(data=[hidden, self.sid]))
+        idle = dict(source="cli", cwd="/", status=dict(type="idle"))
+        active = dict(source="cli", cwd="/", status=dict(type="active"))
+        client.read = AsyncMock(
+            side_effect=[dict(source={"subAgent": "review"}), idle, active, idle, idle]
+        )
+        issues = []
+        with patch.object(reader, "time") as clock:
+            for now, state, reads in [
+                (0, "idle", 2),
+                (1, "idle", 2),
+                (5, "active", 3),
+                (6, "idle", 4),
+            ]:
+                clock.monotonic.return_value = now
+                (row,) = await client.sessions(issues)
+                self.assertEqual(row["status"], state)
+                self.assertEqual(client.read.await_count, reads)
+            client.call.return_value = dict(data=[])
+            self.assertEqual(await client.sessions(issues), [])
+            client.call.return_value = dict(data=[hidden])
+            (row,) = await client.sessions(issues)
+            self.assertEqual(row["address"], "codex@wsl/" + hidden)
+        self.assertEqual(issues, [])
+
     async def test_bad_thread_keeps_siblings(self):
         client = reader.Codex()
         client.call = AsyncMock(return_value=dict(data=[self.sid, str(uuid.uuid4())]))

@@ -184,6 +184,10 @@ async def windows_socket():
 
 
 class Codex:
+    def __init__(self):
+        self.subagents = set()
+        self.idle = {}
+
     async def __aenter__(self):
         self.transport = (
             windows_socket()
@@ -242,34 +246,51 @@ class Codex:
             if cursor is None:
                 break
         records = []
+        now = time.monotonic()
+        subagents = set()
+        idle = {}
         for identifier in identifiers:
             try:
                 identifier = str(uuid.UUID(identifier))
             except (AttributeError, TypeError, ValueError) as exc:
                 problem(issues, "Codex", exc)
                 continue
+            if identifier in self.subagents:
+                subagents.add(identifier)
+                continue
+            if identifier in self.idle:
+                checked, record = self.idle[identifier]
+                if now - checked < 5:
+                    idle[identifier] = (checked, record)
+                    records.append(record)
+                    continue
             try:
                 value = await self.read(identifier)
                 # Subagents have no terminal tab and can outlive their worktree.
                 source = value["source"]
                 if isinstance(source, dict) and "subAgent" in source:
+                    subagents.add(identifier)
                     continue
-                records.append(
-                    {
-                        "address": f"codex@{HOST}/{identifier}",
-                        "name": value.get("name"),
-                        "direct": value.get("canAcceptDirectInput") is True,
-                        "cwd": value["cwd"],
-                        "status": value["status"]["type"],
-                        "activeFlags": value["status"].get("activeFlags"),
-                    }
-                )
+                record = {
+                    "address": f"codex@{HOST}/{identifier}",
+                    "name": value.get("name"),
+                    "direct": value.get("canAcceptDirectInput") is True,
+                    "cwd": value["cwd"],
+                    "status": value["status"]["type"],
+                    "activeFlags": value["status"].get("activeFlags"),
+                }
+                records.append(record)
+                if record["status"] == "idle" and not record["activeFlags"]:
+                    idle[identifier] = (now, record)
             except Exception as exc:
                 problem(issues, "Codex", exc)
                 # Keep the thread reserved even if its metadata could not be read.
                 records.append(
                     {"address": f"codex@{HOST}/{identifier}", "unavailable": True}
                 )
+        # Only retain entries present in this complete loaded-thread list.
+        self.subagents = subagents
+        self.idle = idle
         return records
 
 
@@ -503,17 +524,13 @@ async def codex_rows(issues):
     if not CODEX_SOCKET.exists():
         await disconnect()
         return []
-    if WINDOWS:
-        try:
-            if native_client is None:
-                native_client = await Codex().__aenter__()
-            sessions = await native_client.sessions(issues)
-        except BaseException:
-            await disconnect()
-            raise
-    else:
-        async with Codex() as client:
-            sessions = await client.sessions(issues)
+    try:
+        if native_client is None:
+            native_client = await Codex().__aenter__()
+        sessions = await native_client.sessions(issues)
+    except BaseException:
+        await disconnect()
+        raise
     db = CODEX_HOME / "thread_history_1.sqlite"
     try:
         db_conn = sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=1)

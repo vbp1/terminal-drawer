@@ -148,6 +148,7 @@ class NativeWindows(unittest.IsolatedAsyncioTestCase):
         client.read = AsyncMock(
             return_value=dict(
                 cwd=str(self.root),
+                source="cli",
                 canAcceptDirectInput=True,
                 status=dict(type="active", activeFlags=["waitingOnApproval"]),
             )
