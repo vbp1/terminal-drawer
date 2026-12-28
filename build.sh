@@ -16,6 +16,11 @@ build=$(mktemp -d "$tmp/TerminalDrawer.XXXXXXXX")
 trap 'rm -rf -- "$build"' EXIT
 cp src/{Drawer.cs,Bindings.cs,Bridge.cs,Drawer.xaml,Status.cs,Tray.cs,tray0.ico,tray1.ico,tray2.ico,tray3.ico,FreeHand.png,Claude.png,Codex.png,sessions.py} "$build/"
 cd "$build"
+CGO_ENABLED=1 go build -C "$root" -trimpath -ldflags='-s -w' -o "$build/reader" ./reader
+for dep in github.com/gorilla/websocket github.com/mattn/go-sqlite3; do
+    module=$(go list -C "$root" -m -f '{{.Dir}}' "$dep")
+    cat "$module/LICENSE" >> "$build/NOTICE"
+done
 refs=()
 for lib in PresentationCore PresentationFramework WindowsBase UIAutomationClient UIAutomationTypes; do
     refs+=("/r:WPF/$lib.dll")
@@ -25,7 +30,7 @@ done
     /r:System.Web.Extensions.dll /resource:Drawer.xaml /resource:FreeHand.png /resource:Codex.png /resource:Claude.png \
     /r:System.Windows.Forms.dll /r:System.Drawing.dll /resource:tray0.ico /resource:tray1.ico /resource:tray2.ico \
     /resource:tray3.ico \
-    /resource:sessions.py /win32icon:tray0.ico /out:TerminalDrawer.exe Drawer.cs Bindings.cs Status.cs Tray.cs Bridge.cs
+    /resource:NOTICE /resource:reader /resource:sessions.py /win32icon:tray0.ico /out:TerminalDrawer.exe Drawer.cs Bindings.cs Status.cs Tray.cs Bridge.cs
 if [[ ${1-} == --check ]]; then ./TerminalDrawer.exe --check --distro "$WSL_DISTRO_NAME"; fi
 mkdir -p "$root/dist"
 install -m 755 TerminalDrawer.exe "$root/dist/TerminalDrawer.exe"

@@ -16,23 +16,22 @@ distinct directory per 30-second interval.
 
 ## Build and check
 
-Tested on Windows 11 x64 with Windows Terminal 1.25, .NET Framework 4.8, and Ubuntu 22.04 in WSL with Python 3.11. Requires WSL interop, Windows on `C:`, `powershell.exe` on the WSL PATH, and `websockets` available to `/usr/bin/python3` in the selected distribution. The build uses the Windows .NET Framework compiler, not the .NET SDK.
+Tested on Windows 11 x64 with Windows Terminal 1.25, .NET Framework 4.8, and Ubuntu 22.04 in WSL with Go 1.26.1 and GCC for SQLite. Requires WSL interop, Windows on `C:`, `powershell.exe` on the WSL PATH and an executable `/tmp` in the selected distribution. The build uses the Windows .NET Framework compiler, not the .NET SDK.
 
 From the repository root in an open Windows Terminal tab in WSL:
 
 ```bash
-/usr/bin/python3 -m pip install --user -r requirements.txt
 ./build.sh --check
 ```
 
-The check reads real tab and agent metadata and exercises the UI off-screen without switching tabs. `./build.sh` builds without the check. Copy `dist/TerminalDrawer.exe` to a trusted folder writable only by you and administrators. The executable includes the WSL reader and image resources; keep the Python dependency installed in WSL. Double-click to run against the default distro, or pass `--distro NAME` for a distro name without spaces. Only one instance runs per Windows desktop session.
+The check reads real tab and agent metadata and exercises the UI off-screen without switching tabs. `./build.sh` builds without the check. Copy `dist/TerminalDrawer.exe` to a trusted folder writable only by you and administrators. The executable includes the compiled WSL reader and image resources. Double-click to run against the default distro, or pass `--distro NAME` for a distro name without spaces. Only one instance runs per Windows desktop session.
 
 ## Optional native Windows agents
 
 Install Git in each monitored environment. To also monitor native Windows
 sessions (including PowerShell), run the following in Windows PowerShell with
 Python 3.12. The private environment enables the Windows reader at drawer
-startup. It uses the same embedded code as WSL and does not depend on a
+startup. It uses the embedded Python reader and does not depend on a
 PowerShell profile.
 
 ```powershell
@@ -84,7 +83,7 @@ The drawer runs independently of the tab that started it and keeps the WSL reade
 ## Data and limitations
 
 The Windows app enumerates tabs through UI Automation. It pipes the embedded
-Python reader to the selected local WSL distro. The reader inspects local
+Go reader to the selected local WSL distro. The reader inspects local
 metadata and turn results, including records in transcript files. Each reader
 returns titles, project names, session and turn identifiers, and states through
 a pipe, not the conversation bodies. The application has no cloud service or

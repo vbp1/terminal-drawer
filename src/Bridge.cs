@@ -110,10 +110,20 @@ sealed class Reader : IDisposable {
         }
     }
     void Read(bool check) {
+        string resource = python == null ? "reader" : "sessions.py";
+        using (var source = Assembly.GetExecutingAssembly().GetManifestResourceStream(resource))
+            ReadEmbedded(check, source);
+    }
+    void ReadEmbedded(bool check, Stream source) {
         string distribution = distro == null ? "" : "--distribution " + distro + " ";
+        // Pass the embedded Linux executable through stdin. Keep only an open
+        // descriptor after validating the transfer and before starting the reader.
+        string launch = "--cd ~ --exec /bin/sh -ec \"umask 077; d=$(mktemp -d /tmp/terminal-drawer.XXXXXXXX); " +
+            "trap 'rm -f $d/reader; rmdir $d' EXIT; cat >$d/reader; test $(wc -c <$d/reader) -eq " +
+            source.Length + "; chmod 700 $d/reader; exec 3<$d/reader; rm $d/reader; rmdir $d; trap - EXIT; exec /proc/self/fd/3\"";
         var start = new ProcessStartInfo {
             FileName = python ?? Path.Combine(Environment.SystemDirectory, "wsl.exe"),
-            Arguments = python == null ? distribution + "--cd ~ --exec /usr/bin/python3 -B -u -" : "-I -B -u -X utf8 -",
+            Arguments = python == null ? distribution + launch : "-I -B -u -X utf8 -",
             WorkingDirectory = Environment.SystemDirectory,
             UseShellExecute = false, CreateNoWindow = true,
             RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,
@@ -122,7 +132,6 @@ sealed class Reader : IDisposable {
         using (var worker = Process.Start(start)) {
             try {
                 var errors = worker.StandardError.ReadToEndAsync();
-                using (var source = Assembly.GetExecutingAssembly().GetManifestResourceStream("sessions.py"))
                 using (var input = worker.StandardInput.BaseStream) {
                     if (!source.CopyToAsync(input).Wait(15000,stop.Token)) throw new TimeoutException("Не удалось передать программу сборщику за 15 с.");
                 }
